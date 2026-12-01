@@ -43,7 +43,7 @@ template <int K, int cb, int L, int NT>
 __global__ __launch_bounds__(NT) void quantize_tiles_rdna_kernel(
     const float* __restrict__ input_tiles_ptr, float* __restrict__ output_tiles_ptr,
     uint16_t* __restrict__ output_indices_ptr, half* __restrict__ temp_costs_ptr,
-    uint16_t* __restrict__ temp_edges_ptr, const half2* __restrict__ lut)
+    uint16_t* __restrict__ temp_edges_ptr, const half2* __restrict__ lut, const int tile_len)
 {
     static_assert(K >= 2 && K <= 4 && L % 2 == 0);
     using hword = qt_rdna_hword<K>;
