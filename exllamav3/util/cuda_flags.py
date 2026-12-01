@@ -44,6 +44,8 @@ def nvcc_has_compress_mode(nvcc: list[str] | None) -> bool:
 # them missing through its HAS_* attributes (bindings.cpp), which the Python side checks before using them
 HIP_EXCLUDED_SOURCES = {
     "hgemm_f16acc.cu",      # fp16-accumulator hgemm (hgemm_f16acc): GeForce tensor-core PTX; RDNA uses rocm/wmma_gemm.cu
+    "exl3_gemv_fp32.cu",    # CUDA cp.async / dp4a fp32-exact K=7/8 GEMV; RDNA uses rocm/quant/exl3_gemv_multirow_rdna.cu
+    "exl3_moe_coop_dp4a.cu",# CUDA 4-tile register-streaming dp4a fp32-exact MoE kernels (K <= 4, mul1)
     # Half-integer instances of the CUDA small-m GEMV kernel. On ROCm, quant/exl3_gemv.cu holds the RDNA WMMA
     # GEMV (exl3_gemv_hip, with its own half-integer instances) and rocm/quant/exl3_gemv_rdna.cu implements
     # exl3_gemv.cuh's exl3_gemv / exl3_gemv_try_launch

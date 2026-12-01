@@ -199,7 +199,7 @@ template <int cb>
 __device__ __forceinline__ void dq8_regs_2bits(uint32_t a, uint32_t b, int t_offset, FragB& f0, FragB& f1)
 {
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
-    b = fshift(b, a, ((~t_offset) & 8) << 1);
+    b = __funnelshift_r(b, a, ((~t_offset) & 8) << 1);
     w7 = b & 0xffff;
     BFE16_IMM(w6, b, 2);
     BFE16_IMM(w5, b, 4);
@@ -216,7 +216,7 @@ template <int cb>
 __device__ __forceinline__ void dq8_regs_3bits(uint32_t a, uint32_t b, int s2, FragB& f0, FragB& f1)
 {
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
-    w7 = fshift(b, a, s2);
+    w7 = __funnelshift_r(b, a, s2);
     w6 = w7 >> 3;
     w5 = w6 >> 3;
     w4 = w5 >> 3;
@@ -234,17 +234,17 @@ template <int KA, int cb>
 __device__ __forceinline__ void dq8_regs_half(uint32_t a7, uint32_t b7, int s7, uint32_t a3, uint32_t b3, int s3,
                                               FragB& f0, FragB& f1)
 {
-    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
-    w7 = fshift(b7, a7, s7);
-    w6 = w7 >> (KA + 1);
-    w5 = w6 >> KA;
-    w4 = w5 >> (KA + 1);
-    w3 = fshift(b3, a3, s3);
-    w2 = w3 >> (KA + 1);
-    w1 = w2 >> KA;
-    w0 = w1 >> (KA + 1);
-    decode8<cb>(w0 & 0xffff, w1 & 0xffff, w2 & 0xffff, w3 & 0xffff,
-                w4 & 0xffff, w5 & 0xffff, w6 & 0xffff, w7 & 0xffff, f0, f1);
+    uint32_t t7 = __funnelshift_r(b7, a7, s7);
+    uint32_t w7 = t7 & 0xffffu;
+    uint32_t w6 = bfe16_const<KA + 1>(t7);
+    uint32_t w5 = bfe16_const<2 * KA + 1>(t7);
+    uint32_t w4 = bfe16_const<3 * KA + 2>(t7);
+    uint32_t t3 = __funnelshift_r(b3, a3, s3);
+    uint32_t w3 = t3 & 0xffffu;
+    uint32_t w2 = bfe16_const<KA + 1>(t3);
+    uint32_t w1 = bfe16_const<2 * KA + 1>(t3);
+    uint32_t w0 = bfe16_const<3 * KA + 2>(t3);
+    decode8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, f0, f1);
 }
 
 }  // namespace exl3_gemv_ns

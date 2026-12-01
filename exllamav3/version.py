@@ -1,1 +1,1 @@
-__version__ = "1.6.7+kyojin"
+__version__ = "1.6.8+kyojin"
