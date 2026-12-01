@@ -170,9 +170,7 @@ void gr_mix_q8
     double rms_eps,
     at::Tensor dots,
     c10::optional<at::Tensor> post,
-    at::Tensor mixed,
-    const c10::optional<at::Tensor>& y_prev = c10::nullopt,
-    const c10::optional<at::Tensor>& post_prev = c10::nullopt
+    at::Tensor mixed
 );
 
 // Tiled deterministic GatedResidual mix for prefill row counts (hc_mix_tiled.cu)
