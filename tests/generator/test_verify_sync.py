@@ -42,7 +42,7 @@ def _speculative_generator(monkeypatch, job):
     g.model = SimpleNamespace(caps = (), forward = lambda input_ids, params: torch.zeros(1, 3, 8))
     g.draft_model = g.cache = None
     g.target_recurrent = False
-    g.prev_ids = 0
+    g.prev_ids = g.num_draft_tokens = 0
     g.draft_sample_pinned = torch.empty((32, 8), dtype = torch.long)
     g._stage_arena = lambda rows, width, with_positions: (None, (None, None, None))
     g._upload_arena = lambda arena, rows, width, with_positions, params: None
@@ -84,6 +84,7 @@ def test_serial_readback_still_syncs_the_verify_pass(monkeypatch, overrides):
 
 class _PrefilledJob:
     sequences = [None]
+    max_new_tokens, new_tokens = 100, 5
     def is_prefill_done(self): return True
     def prefill(self, results, chunk_size = None): pass
 
@@ -94,11 +95,12 @@ def _mtp_generator(monkeypatch, calls, verify):
     g.pipeline = g.draft_cache = g.recurrent_cache = g.visualizer = g.sparse_head = g.disk_page_cache = None
     g.cache = SimpleNamespace(initialized = True)
     g.pagetable = SimpleNamespace(num_unreferenced_pages = lambda: 0)
-    g.pending_jobs, g.active_jobs = [], [_PrefilledJob()]
+    g.pending_jobs, g.active_jobs, g.deferred_jobs, g.score_jobs = [], [_PrefilledJob()], [], []
     g.max_batch_size, g.max_chunk_size, g.shared_chunk_size = 16, 2048, 2048
     g.prefill_cooldown = g.prefill_cooldown_left = g.prefill_rotation = 0
     g.draft_model, g.mtp_draft, g.dflash_draft = object(), True, False
     g.num_draft_tokens, g.draft_max_rows, g.hybrid_draft_tokens, g.disk_cache_write_interval = 3, 0, 0, 0
+    g.spec_gate = None
     g.model = SimpleNamespace(config = SimpleNamespace())
     g.iterate_draftmodel_mtp_gen = lambda results, window: None
     g.iterate_gen = lambda results, draft_tokens = None: verify(g)
