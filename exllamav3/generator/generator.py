@@ -55,7 +55,7 @@ from .visualizer import CacheVisualizer
 import time
 from ..util.device_copy import to_device
 import threading
-from collections import deque
+from collections import deque, OrderedDict
 from ..tokenizer import MMEmbedding
 from ..util import profile_opt
 
@@ -439,6 +439,11 @@ class Generator:
         self.score_cache = os.environ.get("EXL3_SYSTEMONE_CACHE", "0") == "1"
         # A group's split-point stash lives in VRAM: it is restored once per question 2..N and freed with the group
         self.score_group_device = os.environ.get("EXL3_SYSTEMONE_GROUP_DEVICE", "1") != "0"
+        # State cache: the split-point stash and pages of the last few decision states outlive their request, so
+        # a later request about the same state resumes at its end. Kept apart from the shared caches (no
+        # checkpoint, pages unpersistable), and dropped first whenever a job needs the pages. 0 turns it off
+        self.score_state_cache_size = max(0, int(os.environ.get("EXL3_SYSTEMONE_STATE_CACHE", "2")))
+        self.score_state_cache = OrderedDict()
         self.score_yielded = False
         self.deferred_jobs = []   # EXL3_REPLY_FIRST: finished jobs not yet released
 
@@ -768,6 +773,7 @@ class Generator:
             job.deallocate_pages()
         for job in list(self.score_jobs):
             self.score_retire(job)
+        self.score_state_clear()
         self.active_jobs.clear()
         self.pending_jobs.clear()
         self.score_jobs.clear()
@@ -839,9 +845,11 @@ class Generator:
         elif job in self.pending_jobs:
             self.pending_jobs.remove(job)
         elif job in self.active_jobs:
-            # The checkpoint may have rolled the state back by the time it fails: the job has to go either way
+            # The checkpoint may have rolled the state back by the time it fails: the job has
+            # to go either way. Upstream's try/finally plus our containment: a raising commit
+            # is logged and skipped, and the finally covers the wrapper's own cleanup path.
             try:
-                job.commit_recurrent_checkpoint()
+                self.commit_recurrent_checkpoint_contained(job)
             finally:
                 job.deallocate_pages()
                 self.active_jobs.remove(job)
@@ -1112,6 +1120,11 @@ class Generator:
                 self.recurrent_cache.pipeline = None
             self.pipeline = None
         self.flush_deferred()
+        try:
+            # Cached decision states hold stash handles in the tensor-parallel ranks, which outlive this object
+            self.score_state_clear()
+        except Exception as e:
+            print(f" ## Warning: releasing cached decision states failed ({e!r})")
         if self.disk_page_cache is not None:
             # Persist what is still only in VRAM or RAM, then let the writer drain before its sources go away.
             # After abort() (generator error), nothing is written
@@ -1342,7 +1355,23 @@ class Generator:
                 host_pool.release()
                 if self.model.loaded_tp:
                     self.model.tp_dispatch_all(mp_host_pool_release, ())
-        self.pagetable.defrag()
+        pt = self.pagetable
+        if pt.defrag_due():
+            # Cached decision states keep their pages referenced between requests, and defrag() moves every page
+            try:
+                self.score_state_clear()
+            except Exception as e:
+                print(f" ## Warning: releasing cached decision states before defrag failed ({e!r})")
+            held = list(pt.referenced_pages.values())
+            if held:
+                # A leak. defrag() would assert inside iterate() and take every job down; skip it until it is due
+                # again. An error inside defrag() itself is not caught: the table may be half moved by then
+                pt.last_defrag_serial = pt.access_serial
+                sample = "; ".join(f"ref_count={p.ref_count} kv_position={p.kv_position} phash={p.phash.hex()}"
+                                   for p in held[:6])
+                print(f" ## Warning: defrag skipped, {len(held)} page(s) still referenced with no job left ({sample})")
+            else:
+                pt.defrag()
         # Dynamic expert placement: apply any pending swap sweep now, between generations —
         # a placement change perturbs the logits slightly (same expert, different device
         # numerics) and must never land mid-stream
@@ -1439,7 +1468,6 @@ class Generator:
                 continue
             try:
                 job.maybe_stash_recurrent(self.recurrent_cache)
-                job.update_rolling_checkpoint()
             except Exception as e:
                 # Latch per job: this is called every iteration, so an unlatched warning would spam the
                 # log at decode rate for the life of the generation.
@@ -1447,6 +1475,37 @@ class Generator:
                 print(f" ## Warning: recurrent checkpoint failed for job "
                       f"{getattr(job, 'serial_number', '?')} ({repr(e)}); checkpointing "
                       f"disabled for this job, generation continues")
+                continue
+            # The rolling copy has its own latch: losing it only costs a follow-up some replay, and must not take
+            # the job's regular checkpoints down with it
+            if getattr(job, "_exl3_rolling_broken", False):
+                continue
+            try:
+                job.update_rolling_checkpoint()
+            except Exception as e:
+                job._exl3_rolling_broken = True
+                try:
+                    job.drop_rolling_checkpoint()
+                except Exception:
+                    job.rolling_stash = None
+                print(f" ## Warning: rolling recurrent checkpoint failed for job "
+                      f"{getattr(job, 'serial_number', '?')} ({repr(e)}); rolling copy disabled for this job")
+
+
+    def commit_recurrent_checkpoint_contained(self, job):
+        # 🔴 Same failure class as 06: commit_recurrent_checkpoint() rewinds the state and writes the shared
+        # recurrent cache (put/adopt) for a job that is ending. A raise here would skip deallocate_pages() and
+        # escape iterate()/cancel(), latching self.error for every job. The checkpoint only saves a follow-up
+        # prompt some replay, so a failure drops it and the job ends as it would have without it.
+        try:
+            job.commit_recurrent_checkpoint()
+        except Exception as e:
+            print(f" ## Warning: final recurrent checkpoint failed for job "
+                  f"{getattr(job, 'serial_number', '?')} ({repr(e)}); a follow-up will replay further")
+            try:
+                job.drop_rolling_checkpoint()
+            except Exception:
+                job.rolling_stash = None
 
 
     def all_jobs_need_one_token(self) -> bool:
@@ -2928,12 +2987,7 @@ class Generator:
                     print(f" ## Warning: recurrent stash before requeue failed for job "
                           f"{getattr(job, 'serial_number', '?')} ({repr(e)}); the requeued "
                           f"job will re-prefill from an earlier checkpoint")
-            try:
-                job.commit_recurrent_checkpoint()
-            except Exception as e:
-                job.drop_rolling_checkpoint()
-                print(f" ## Warning: end-of-job recurrent checkpoint failed for job "
-                      f"{getattr(job, 'serial_number', '?')} ({repr(e)}); a follow-up replays from an earlier one")
+            self.commit_recurrent_checkpoint_contained(job)
             if _REPLY_FIRST and job not in requeuing_jobs:
                 self.deferred_jobs.append(job)   # released by flush_deferred() after the results are out
             else:
@@ -3018,7 +3072,12 @@ class Generator:
     def score_can_start(self, job) -> bool:
         if self.recurrent_cache is not None and not self.cache.free_list:
             return False
-        return job.current_new_pages_required() <= self.pagetable.num_unreferenced_pages()
+        need = job.current_new_pages_required()
+        group = job.score_group
+        if need > self.pagetable.num_unreferenced_pages():
+            # Keep the entry this job could resume from: dropping it would cost more pages than it frees
+            self.score_state_make_room(need, keep = self.score_state_key(job, group) if group is not None else None)
+        return need <= self.pagetable.num_unreferenced_pages()
 
 
     def _score_t(self):
@@ -3052,6 +3111,8 @@ class Generator:
 
         if rc is not None:
             group = job.score_group
+            if group is not None and group.stash is None and group.anchor is None:
+                self.score_state_lookup(job, group)
             if group is not None and group.stash is not None and self.score_group_resume(job, seq, group):
                 stashed = group.stash
             job.free_recurrent_state()
@@ -3073,7 +3134,8 @@ class Generator:
             if start < boundary and self.score_cache:
                 plan.append((boundary, "checkpoint"))
             group = job.score_group
-            if (group is not None and group.stash is None and group.pending > 1 and
+            if (group is not None and group.stash is None and group.anchor is None and
+                    (group.pending > 1 or getattr(self, "score_state_cache_size", 0)) and
                     boundary < group.split_at < L and start < group.split_at):
                 plan.append((group.split_at, "group"))
         plan.append((L, "logits"))
@@ -3285,7 +3347,8 @@ class Generator:
         group = job.score_group
         try:
             state = job.recurrent_state
-            if (group is None or group.stash is not None or group.pending <= 1 or state is None or
+            if (group is None or group.stash is not None or group.anchor is not None or
+                    (group.pending <= 1 and not getattr(self, "score_state_cache_size", 0)) or state is None or
                     seq.kv_position != group.split_at or not self.score_state_ok(seq, state)):
                 return
             group.stash = self.score_group_stash_state(state)
@@ -3360,6 +3423,25 @@ class Generator:
     def score_group_release(self, group):
         stashed, group.stash = group.stash, None
         anchor, group.anchor = group.anchor, None
+        entry, group.state_entry = getattr(group, "state_entry", None), None
+        if entry is not None:
+            # Borrowed from the state cache, which still owns it
+            return
+        if stashed is not None and anchor is not None and getattr(self, "score_state_cache_size", 0):
+            try:
+                key = self.score_state_key(anchor, group)
+                if key is not None and key not in self.score_state_cache:
+                    self.score_state_cache[key] = {"stash": stashed, "anchor": anchor,
+                                                   "anchor_page": group.split_at // PAGE_SIZE}
+                    while len(self.score_state_cache) > self.score_state_cache_size:
+                        self.score_state_drop(next(iter(self.score_state_cache)))
+                    return
+            except Exception as e:
+                print(f" ## Warning: keeping a score group's state failed ({e!r}); released instead")
+        self.score_release_stash(stashed, anchor)
+
+
+    def score_release_stash(self, stashed, anchor):
         if stashed is not None:
             try:
                 # A pair stash: host tensors and/or one TP handle per side
@@ -3376,6 +3458,69 @@ class Generator:
             if job is not None:
                 self.reap_failed_job(job, error, results)
             self.pipeline.forget_owner(job)
+
+
+    def score_state_key(self, job, group):
+        """The identity of a decision state: the token prefix up to the group's split point, as the content hash
+        of its last complete page (a chain hash) and the tokens of the partial page after it."""
+        seq = job.sequences[0]
+        split = group.split_at
+        if not split or split >= len(seq.sequence_ids):
+            return None
+        boundary = split // PAGE_SIZE * PAGE_SIZE
+        np = boundary // PAGE_SIZE
+        if np > len(seq.page_hashes):
+            return None
+        head = seq.page_hashes[np - 1] if np else None
+        tail = tuple(seq.sequence_ids.torch_slice(boundary, split).flatten().tolist())
+        return split, head, tail
+
+
+    def score_state_lookup(self, job, group):
+        """Lend a cached state to a group whose split point it matches, as if an earlier member had stashed it."""
+        if not getattr(self, "score_state_cache", None):
+            return
+        key = self.score_state_key(job, group)
+        entry = self.score_state_cache.get(key) if key is not None else None
+        if entry is None:
+            return
+        self.score_state_cache.move_to_end(key)
+        group.stash = entry["stash"]
+        group.anchor = entry["anchor"]
+        group.anchor_page = entry["anchor_page"]
+        group.state_entry = entry
+        self.score_state_hits = getattr(self, "score_state_hits", 0) + 1
+
+
+    def score_state_drop(self, key):
+        entry = self.score_state_cache.pop(key, None)
+        if entry is not None:
+            self.score_release_stash(entry["stash"], entry["anchor"])
+
+
+    def score_state_clear(self):
+        # getattr: a Generator built without __init__ (the build-time stubs) has no state cache
+        for key in list(getattr(self, "score_state_cache", None) or ()):
+            self.score_state_drop(key)
+
+
+    def score_state_make_room(self, need: int, keep = None):
+        """Drop cached states, oldest first, until `need` pages are unreferenced. A state lent to a running group
+        is not dropped (its pages are held by that group's members anyway)."""
+        cache = getattr(self, "score_state_cache", None)
+        if not cache:
+            return
+        pt = self.pagetable
+        for key in list(cache):
+            if need <= pt.num_unreferenced_pages():
+                return
+            if key == keep:
+                continue
+            entry = self.score_state_cache[key]
+            if any(getattr(j.score_group, "state_entry", None) is entry for j in self.score_jobs
+                   if j.score_group is not None):
+                continue
+            self.score_state_drop(key)
 
 
     def reap_failed_job(self, job, error, results: list):
@@ -3431,6 +3576,9 @@ class Generator:
 
             skipped_jobs = []
             for job in self.pending_jobs.copy():
+
+                if len(job.sequences) + current_max_batch <= self.max_batch_size:
+                    self.score_state_make_room(job.current_new_pages_required())
 
                 # A score job running across rounds holds a recurrent state slot outside max_batch_size,
                 # so a full batch is no longer the only way to run out of slots

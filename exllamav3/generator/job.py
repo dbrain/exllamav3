@@ -79,6 +79,7 @@ class ScoreGroup:
         self.stash = None
         self.anchor = None          # member whose pages hold the shared partial page
         self.anchor_page = None     # its index in the anchor's allocated_pages
+        self.state_entry = None     # the generator's state-cache entry this group borrowed its stash from
 
 
 class Job:

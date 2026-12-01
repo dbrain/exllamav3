@@ -153,7 +153,9 @@ void gr_mix
     double rms_eps,
     at::Tensor dots,
     c10::optional<at::Tensor> post,
-    at::Tensor mixed
+    at::Tensor mixed,
+    const c10::optional<at::Tensor>& y_prev = c10::nullopt,
+    const c10::optional<at::Tensor>& post_prev = c10::nullopt
 );
 
 // Int8 variant (per-row fn scale, per-output-column up scale); see hc_mix.cu

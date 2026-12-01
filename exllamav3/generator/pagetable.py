@@ -873,13 +873,15 @@ class PageTable:
                     k += 1
 
 
+    def defrag_due(self):
+        """Whether the next defrag() would do anything. It needs a table nobody references when it does"""
+        return self.generator.enable_defrag and self.access_serial >= self.last_defrag_serial + self.max_pages * 8
+
+
     def defrag(self, debug = False):
 
-        if not self.generator.enable_defrag:
-            return
-
         # Defragment once job queue is empty and all pages have been touched at least once
-        if self.access_serial < self.last_defrag_serial + self.max_pages * 8:
+        if not self.defrag_due():
             return
         self.last_defrag_serial = self.access_serial
 
