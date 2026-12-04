@@ -185,5 +185,240 @@ __device__ __forceinline__ void ph_dots9b(const Params& p, Smem<S>& s, int vm, u
     }
 }
 
+// Finalize at 1..4 rows. rmr and t depend on the row only, so the block computes them once (behind two barriers) instead of once per round
+// behind three; after that each warp owns its column quads and runs its rounds without barriers. Per-element arithmetic and order as ph_finalize9.
+template <class S, int RT, bool GS>
+__device__ __forceinline__ void ph_fin9c(const Params& p, Smem<S>& s)
+{
+    MF_DIMS
+    using namespace mf7;
+    constexpr int CH = 32, NI = LR / 32, NTB = (LR * RT + THREADS - 1) / THREADS, D4 = D / 4;
+    static_assert(LR % 32 == 0 && D % CH == 0 && H == 4, "finalize shape");
+    const int team = threadIdx.x >> 8, tid = threadIdx.x & 255, lane = tid & 31, warp = tid >> 5;
+    const int total = DM::FIN_CHUNKS, stride = p.G * 2;
+    float* t_s = s.u.h.t[0];
+    float* rmr_s = s.u.h.rmr[0];
+    const float inv_h = 1.0f / (float) H;
+
+    auto load_up = [&](int cidx, uint32_t (&u)[H][NI])
+    {
+        const int c = cidx * (CH / 4) + warp;
+        #pragma unroll
+        for (int h = 0; h < H; ++h)
+            #pragma unroll
+            for (int i = 0; i < NI; ++i) u[h][i] = *(const uint32_t*) (p.upt + upt_u32<S>(h, c, lane + 32 * i) * 4);
+    };
+
+    float dsum = 0.0f;
+    float4 dd[NTB];
+    if (threadIdx.x < H * RT) { const int r = threadIdx.x / H, h = threadIdx.x % H; dsum = p.dots[dots_idx<S>(r, MR, h)]; }
+    #pragma unroll
+    for (int q = 0; q < NTB; ++q)
+    {
+        const int idx = threadIdx.x + THREADS * q;
+        dd[q] = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (idx < LR * RT) { const int r = idx / LR, ii = idx % LR; dd[q] = *(const float4*) (p.dots + dots_idx<S>(r, 0, 0) + (size_t) ii * H); }
+    }
+    int cidx = blockIdx.x * 2 + team;
+    if (threadIdx.x < H * RT) rmr_s[threadIdx.x] = rsqrtf(dsum / (float) D + p.rms_eps);
+    __syncthreads();
+    #pragma unroll
+    for (int q = 0; q < NTB; ++q)
+    {
+        const int idx = threadIdx.x + THREADS * q;
+        if (idx < LR * RT)
+        {
+            const int r = idx / LR, ii = idx % LR;
+            float v = 0.0f;
+            v = fmaf(rmr_s[r * 4 + 0], dd[q].x, v); v = fmaf(rmr_s[r * 4 + 1], dd[q].y, v); v = fmaf(rmr_s[r * 4 + 2], dd[q].z, v); v = fmaf(rmr_s[r * 4 + 3], dd[q].w, v);
+            v *= inv_h;
+            t_s[r * LR + ii] = v * sigmoidf_(v);
+        }
+    }
+    if (blockIdx.x == 0 && threadIdx.x < H)
+    {
+        #pragma unroll
+        for (int r = 0; r < RT; ++r)
+        {
+            const float* dr = p.dots + dots_idx<S>(r, 0, 0);
+            float v = 0.0f;
+            #pragma unroll
+            for (int h = 0; h < H; ++h) v = fmaf(rmr_s[r * 4 + h], dr[(size_t) (LR + threadIdx.x) * H + h], v);
+            p.post[(size_t) r * H + threadIdx.x] = 2.0f * sigmoidf_(v * inv_h);
+        }
+    }
+    __syncthreads();
+    #pragma unroll 1
+    for (; cidx < total; cidx += stride)
+    {
+        const int c = cidx * (CH / 4) + warp;
+        uint32_t up[H][NI];
+        load_up(cidx, up);
+        float4 g[RT][H];
+        #pragma unroll
+        for (int r = 0; r < RT; ++r)
+            #pragma unroll
+            for (int h = 0; h < H; ++h) g[r][h] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 gsc[H];
+        #pragma unroll
+        for (int i = 0; i < NI; ++i)
+        {
+            const int ii = lane + 32 * i;
+            float ti[RT];
+            #pragma unroll
+            for (int r = 0; r < RT; ++r) ti[r] = t_s[r * LR + ii];
+            if (GS && (i & 1) == 0)
+            {
+                #pragma unroll
+                for (int h = 0; h < H; ++h) gsc[h] = *(const float4*) (p.up_scale + upgs_idx<S>(h, c, ii));
+            }
+            #pragma unroll
+            for (int h = 0; h < H; ++h)
+            {
+                float u0, u1, u2, u3;
+                unpack_s8x4(up[h][i], u0, u1, u2, u3);
+                if (GS) { u0 = gs_dq(u0, gsc[h].x); u1 = gs_dq(u1, gsc[h].y); u2 = gs_dq(u2, gsc[h].z); u3 = gs_dq(u3, gsc[h].w); }
+                #pragma unroll
+                for (int r = 0; r < RT; ++r)
+                {
+                    g[r][h].x = fmaf(ti[r], u0, g[r][h].x); g[r][h].y = fmaf(ti[r], u1, g[r][h].y);
+                    g[r][h].z = fmaf(ti[r], u2, g[r][h].z); g[r][h].w = fmaf(ti[r], u3, g[r][h].w);
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < RT; ++r)
+            #pragma unroll
+            for (int h = 0; h < H; ++h)
+                for (int o = 16; o > 0; o >>= 1)
+                {
+                    g[r][h].x += __shfl_xor(g[r][h].x, o, 32); g[r][h].y += __shfl_xor(g[r][h].y, o, 32);
+                    g[r][h].z += __shfl_xor(g[r][h].z, o, 32); g[r][h].w += __shfl_xor(g[r][h].w, o, 32);
+                }
+        if (lane == 0)
+        {
+            #pragma unroll
+            for (int r = 0; r < RT; ++r)
+            {
+                const float4* s4 = (const float4*) (p.xin + xin_row<S>(r, 0));
+                float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                #pragma unroll
+                for (int h = 0; h < H; ++h)
+                {
+                    const float4 sc = GS ? make_float4(1.0f, 1.0f, 1.0f, 1.0f) : *(const float4*) (p.up_scale + upsc_idx<S>(h, c));
+                    float4 sv = s4[(size_t) h * D4 + c];
+                    half4 wq = *(const half4*) (p.w + upsc_idx<S>(h, c));
+                    float coef = rmr_s[r * 4 + h] * inv_h;
+                    o.x = fmaf(sigmoidf_(g[r][h].x * sc.x) * coef * __low2float(wq.x),  sv.x, o.x);
+                    o.y = fmaf(sigmoidf_(g[r][h].y * sc.y) * coef * __high2float(wq.x), sv.y, o.y);
+                    o.z = fmaf(sigmoidf_(g[r][h].z * sc.z) * coef * __low2float(wq.y),  sv.z, o.z);
+                    o.w = fmaf(sigmoidf_(g[r][h].w * sc.w) * coef * __high2float(wq.y), sv.w, o.w);
+                }
+                half2* out2 = (half2*) (p.mixed + mixed_row<S>(r));
+                out2[c * 2] = __floats2half2_rn(o.x, o.y);
+                out2[c * 2 + 1] = __floats2half2_rn(o.z, o.w);
+            }
+        }
+    }
+}
+
+// the gs and per-row scale paths as separate instantiations: one kernel holding both (a runtime branch) spills 26-82 VGPRs at the 192 cap
+template <class S, int RT>
+__device__ __forceinline__ void ph_fin9b(const Params& p, Smem<S>& s)
+{
+    if (p.gs) ph_fin9c<S, RT, true>(p, s);
+    else ph_fin9c<S, RT, false>(p, s);
+}
+
+// Router at 1..4 rows. A wave's router rows are issued before the mixed rows are staged into LDS (they do not depend on them), and the shared
+// gate logit runs on its own extra block (blockIdx.x == p.G) instead of after block G-1's last wave's experts. Arithmetic and order as ph_router9.
+template <class S, int RT>
+__device__ __forceinline__ void ph_router9b(const Params& p, Smem<S>& s)
+{
+    MF_DIMS
+    using namespace mf7;
+    constexpr int NIT = D / 64, NE = 2;
+    static_assert(D % 64 == 0, "router7 shape");
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int step = NE * 16 * p.G;
+    half* mx = s.u.g.A;
+    const bool sgl_block = blockIdx.x == p.G;
+    int eb = wave * p.G + blockIdx.x;
+    uint32_t g[NE][NIT];
+    auto load = [&](int eb)
+    {
+        #pragma unroll
+        for (int k = 0; k < NE; ++k)
+        {
+            const int e = eb + k * 16 * p.G;
+            const uint32_t* g2 = (const uint32_t*) (p.router + router_row<S>(e < NEXP ? e : eb));
+            #pragma unroll
+            for (int i = 0; i < NIT; ++i) g[k][i] = g2[lane + 32 * i];
+        }
+    };
+    if (!sgl_block && eb < NEXP) load(eb);
+    for (int i = threadIdx.x; i < RT * D / 8; i += THREADS) ((uint4*) mx)[i] = ((const uint4*) p.mixed)[i];
+    __syncthreads();
+    if (sgl_block)
+    {
+        if (wave != 0) return;
+        constexpr int NT3 = (D + 1023) / 1024;
+        #pragma unroll 1
+        for (int r = 0; r < RT; ++r)
+        {
+            float pt[32];
+            #pragma unroll
+            for (int j = 0; j < 32; ++j)
+            {
+                float a = 0.0f;
+                #pragma unroll
+                for (int t = 0; t < NT3; ++t)
+                {
+                    const int i = lane + 32 * j + 1024 * t;
+                    if (i < D) a = fmaf(__half2float(p.sgate_w[i]), __half2float(mx[(size_t) r * D + i]), a);
+                }
+                pt[j] = a;
+            }
+            #pragma unroll
+            for (int w = 16; w >= 1; w >>= 1)
+            {
+                #pragma unroll
+                for (int j = 0; j < w; ++j) pt[j] += pt[j + w];
+            }
+            const float v = wave_sum_down(pt[0]);
+            if (lane == 0) p.sgl[r] = v;
+        }
+        return;
+    }
+    for (bool first = true; eb < NEXP; eb += step, first = false)
+    {
+        if (!first) load(eb);
+        #pragma unroll
+        for (int k = 0; k < NE; ++k)
+        {
+            const int e = eb + k * 16 * p.G;
+            if (e < NEXP)
+            {
+                #pragma unroll 1
+                for (int r = 0; r < RT; ++r)
+                {
+                    const half2* h2 = (const half2*) (mx + (size_t) r * D);
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < NIT; ++i)
+                    {
+                        const half2 gg = __builtin_bit_cast(half2, g[k][i]);
+                        const half2 hh = h2[lane + 32 * i];
+                        sum = fmaf(__half2float(__low2half(hh)), __half2float(__low2half(gg)), sum);
+                        sum = fmaf(__half2float(__high2half(hh)), __half2float(__high2half(gg)), sum);
+                    }
+                    const float v = wave_sum_down(sum);
+                    if (lane == 0) p.scores[scores_idx<S>(r, e)] = __float2half_rn(v);
+                }
+            }
+        }
+    }
+}
+
 }  // namespace mf9
 #endif

@@ -29,7 +29,7 @@ template <class S7, bool TM, int OCC, int INL, int ABL = 0> int grid7()
     return G;
 }
 template <class S, class B> constexpr bool IS_OR_WIDE = std::is_same_v<S, B> || std::is_same_v<S, mf::Wide<B>>;
-template <class S> constexpr bool MV2_SHAPE = IS_OR_WIDE<S, mf::QwenK4S6> || IS_OR_WIDE<S, mf::Q4MoeK4S4> || IS_OR_WIDE<S, mf::Q4MoeK4S6>;
+template <class S> constexpr bool MV2_SHAPE = IS_OR_WIDE<S, mf::QwenK4S6> || IS_OR_WIDE<S, mf::Q4MoeK4S4> || IS_OR_WIDE<S, mf::Q4MoeK4S5> || IS_OR_WIDE<S, mf::Q4MoeK4S6>;
 template <class S> struct Match7
 {
     static bool eq(int D, int H, int LR, int NEXP, int TOPK, int INTER, int RB, int SB)
@@ -69,16 +69,38 @@ template <class S7, bool TM, int OCC, int INL, int ABL = 0> void launch7(const a
     if constexpr (OCC == 4)
     {
         static_assert(!TM && INL == 1, "split launches: no timing build, inline phases");
-        // glue2: the dots stage at 1 and 2 rows as a kernel specialised on rows (narrow shapes; R >= 3 keeps stage 0, see exl3_moe_glue2.cuh)
-        bool dots2 = false;
+        // glue2: the dots stage at 1 and 2 rows and the finalize and router stages at 1..4 rows as kernels specialised on rows (narrow shapes; dots at 3 and 4 rows keeps stage 0, see exl3_moe_glue2.cuh)
+        bool dots2 = false, fin2 = false;
         if constexpr (MV2_SHAPE<S7> && mf::TRows<S7>::v <= mf::MAXR)
         {
-            if (glue2 && R == 1) { mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 71><<<p.G, mf::THREADS, 0, stream>>>(p, vmask); dots2 = true; }
-            if (glue2 && R == 2) { mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 72><<<p.G, mf::THREADS, 0, stream>>>(p, vmask); dots2 = true; }
+            if (glue2)
+            {
+                switch (R)
+                {
+                    case 1: { mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 71><<<p.G, mf::THREADS, 0, stream>>>(p, vmask); mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 81><<<p.G, mf::THREADS, 0, stream>>>(p, vmask); dots2 = fin2 = true; break; }
+                    case 2: { mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 72><<<p.G, mf::THREADS, 0, stream>>>(p, vmask); mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 82><<<p.G, mf::THREADS, 0, stream>>>(p, vmask); dots2 = fin2 = true; break; }
+                    case 3: { mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 0><<<p.G, mf::THREADS, 0, stream>>>(p, vmask); mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 83><<<p.G, mf::THREADS, 0, stream>>>(p, vmask); dots2 = fin2 = true; break; }
+                    case 4: { mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 0><<<p.G, mf::THREADS, 0, stream>>>(p, vmask); mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 84><<<p.G, mf::THREADS, 0, stream>>>(p, vmask); dots2 = fin2 = true; break; }
+                }
+            }
         }
         if (!dots2) { mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 0><<<p.G, mf::THREADS, 0, stream>>>(p, vmask); }
-        mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 1><<<p.G, mf::THREADS, 0, stream>>>(p, vmask);
-        mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 2><<<p.G, mf::THREADS, 0, stream>>>(p, vmask);
+        if (!fin2) { mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 1><<<p.G, mf::THREADS, 0, stream>>>(p, vmask); }
+        bool router2 = false;
+        if constexpr (MV2_SHAPE<S7> && mf::TRows<S7>::v <= mf::MAXR)
+        {
+            if (glue2)
+            {
+                switch (R)
+                {
+                    case 1: { mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 91><<<p.G + 1, mf::THREADS, 0, stream>>>(p, vmask); router2 = true; break; }
+                    case 2: { mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 92><<<p.G + 1, mf::THREADS, 0, stream>>>(p, vmask); router2 = true; break; }
+                    case 3: { mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 93><<<p.G + 1, mf::THREADS, 0, stream>>>(p, vmask); router2 = true; break; }
+                    case 4: { mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 94><<<p.G + 1, mf::THREADS, 0, stream>>>(p, vmask); router2 = true; break; }
+                }
+            }
+        }
+        if (!router2) { mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 2><<<p.G, mf::THREADS, 0, stream>>>(p, vmask); }
         if (mv2)
         {
             if constexpr (MV2_SHAPE<S7>)
@@ -146,7 +168,7 @@ void mf9_half(at::Tensor& x, const at::Tensor& fn, const at::Tensor& fn_scale, c
         XW(mf::SmallK3S4) XW(mf::SmallK3S5) XW(mf::SmallK4S4) XW(mf::SmallK4S5)
         XW(mf::QwenK4S6) XW(mf::QwenK5S6) XW(mf::SmallK4S6) XW(mf::SmallK5S6)
         XW(mf::QwenK4S8) XW(mf::QwenK5S8) XW(mf::SmallK4S8) XW(mf::SmallK5S8)
-        XW(mf::Q4MoeK4S4) XW(mf::Q4MoeK4S6)
+        XW(mf::Q4MoeK4S4) XW(mf::Q4MoeK4S5) XW(mf::Q4MoeK4S6)
 #undef XW
         TORCH_CHECK(false, "mf9: shape not instantiated for wide launches");
     }
@@ -178,7 +200,7 @@ void mf9_half(at::Tensor& x, const at::Tensor& fn, const at::Tensor& fn_scale, c
     X9D(mf::QwenK4S6) X9D(mf::QwenK5S6) X9D(mf::SmallK4S6) X9D(mf::SmallK5S6)
     X9D(mf::QwenK4S8) X9D(mf::QwenK5S8) X9D(mf::SmallK4S8) X9D(mf::SmallK5S8)
     X9D(mf::SmallK3S4) X9D(mf::SmallK3S5) X9D(mf::SmallK4S4) X9D(mf::SmallK4S5)
-    X9D(mf::Q4MoeK4S4) X9D(mf::Q4MoeK4S6)
+    X9D(mf::Q4MoeK4S4) X9D(mf::Q4MoeK4S5) X9D(mf::Q4MoeK4S6)
 #undef X9D
     TORCH_CHECK(false, "mf9: shape not instantiated");
 }

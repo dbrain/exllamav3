@@ -323,7 +323,7 @@ __global__ __launch_bounds__(THREADS) __attribute__((amdgpu_num_vgpr(192))) void
 
 // Split launches. The same phases and the same block partition as body9 (G = two blocks per WGP), but every grid barrier is a kernel boundary,
 // so no block ever waits for another one and residency does not matter (a desktop client sharing the iGPU cannot stall or corrupt the step).
-// Stage 0 dots | 1 finalize | 2 router | 3 top-k + gate/up | 4 down | 5 combine | 6 top-k alone (mv2, exl3_moe_mv2.cuh) | 71, 72 dots at R = 1, 2 (glue2, exl3_moe_glue2.cuh). The top-k result crosses the boundaries through seldbg (selected experts and weights, written by block 0 of stage 3).
+// Stage 0 dots | 1 finalize | 2 router | 3 top-k + gate/up | 4 down | 5 combine | 6 top-k alone (mv2, exl3_moe_mv2.cuh) | 71, 72 dots and 81..84 finalize and 91..94 router at R = 1..4 (glue2, exl3_moe_glue2.cuh). The top-k result crosses the boundaries through seldbg (selected experts and weights, written by block 0 of stage 3).
 template <class S, bool INL, int ABL, int STAGE>
 __device__ __forceinline__ void body9s(const Params& p, int vm)
 {
@@ -333,6 +333,8 @@ __device__ __forceinline__ void body9s(const Params& p, int vm)
     if constexpr (STAGE == 0) { if (vm & V_T0) touch_static<S>(p, vm, sink); FRONT_DOTS(p, s, vm, sink); }
     if constexpr (STAGE == 71 || STAGE == 72) { if (vm & V_T0) touch_static<S>(p, vm, sink); ph_dots9b<S, STAGE - 70>(p, s, vm, sink); }   // glue2 dots, R = STAGE - 70
     if constexpr (STAGE == 1) FRONT_FIN(false, p, s);
+    if constexpr (STAGE >= 81 && STAGE <= 84) ph_fin9b<S, STAGE - 80>(p, s);   // glue2 finalize, R = STAGE - 80
+    if constexpr (STAGE >= 91 && STAGE <= 94) ph_router9b<S, STAGE - 90>(p, s);   // glue2 router, R = STAGE - 90, grid p.G + 1
     if constexpr (STAGE == 2) FRONT_ROUTER(p, s);
     if constexpr (STAGE == 3)
     {

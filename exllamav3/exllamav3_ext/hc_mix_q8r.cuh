@@ -162,7 +162,10 @@ void gr_dots_q8r_kernel
     }
 }
 
-template <int H, int RT, bool HALF_OUT>
+// LRC > 0 (EXL3_GR_FIN2): the low rank and the group-scale flag are compile-time and each lane loads its whole rank sweep
+// before the first fma, instead of one dependent load per 32-rank step (the 1-row call was latency bound: ~100 us against
+// ~38 us for the same sweep in the fused MoE finalize). Same fma order, so bit-identical.
+template <int H, int RT, bool HALF_OUT, int LRC = 0, int GSC = -1>
 __global__ __launch_bounds__(NUM_THREADS)
 void gr_finalize_q8r_kernel
 (
@@ -174,12 +177,14 @@ void gr_finalize_q8r_kernel
     float* __restrict__ post,            // (RT, H) or nullptr
     void* __restrict__ mixed,            // (RT, D) half or float
     const int D,
-    const int LR,
+    const int LR_,
     const int chunk_cols,
     const float rms_eps,
-    const int gs = 0
+    const int gs_ = 0
 )
 {
+    const int LR = LRC ? LRC : LR_;
+    const bool gs = GSC < 0 ? gs_ != 0 : GSC == 1;
     const int M = LR + (post ? H : 0);
 
     __shared__ float rmr_s[RT][H];
@@ -230,8 +235,8 @@ void gr_finalize_q8r_kernel
             #pragma unroll
             for (int h = 0; h < H; ++h) g[q][h] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         float4 gsc[H];
-        #pragma unroll GRR_FIN_UNROLL
-        for (int i = lane; i < LR; i += 32)
+        auto load_u = [&](int i, int h) { return *(const uint32_t*) (upt + ((((size_t) h * D4 + c) * LR + i) * 4)); };
+        auto step = [&](int i, const uint32_t (&u)[H])
         {
             float ti[RT];
             #pragma unroll
@@ -244,9 +249,8 @@ void gr_finalize_q8r_kernel
             #pragma unroll
             for (int h = 0; h < H; ++h)
             {
-                uint32_t u = *(const uint32_t*) (upt + ((((size_t) h * D4 + c) * LR + i) * 4));
                 float u0, u1, u2, u3;
-                unpack_s8x4(u, u0, u1, u2, u3);
+                unpack_s8x4(u[h], u0, u1, u2, u3);
                 if (gs) { u0 = gs_dq(u0, gsc[h].x); u1 = gs_dq(u1, gsc[h].y); u2 = gs_dq(u2, gsc[h].z); u3 = gs_dq(u3, gsc[h].w); }
                 #pragma unroll
                 for (int q = 0; q < RT; ++q)
@@ -256,6 +260,29 @@ void gr_finalize_q8r_kernel
                     g[q][h].z = fmaf(ti[q], u2, g[q][h].z);
                     g[q][h].w = fmaf(ti[q], u3, g[q][h].w);
                 }
+            }
+        };
+        if constexpr (LRC > 0)
+        {
+            static_assert(LRC % 32 == 0, "the rank sweep is whole 32-lane steps");
+            constexpr int NI = LRC / 32;
+            uint32_t up[NI][H];
+            #pragma unroll
+            for (int k = 0; k < NI; ++k)
+                #pragma unroll
+                for (int h = 0; h < H; ++h) up[k][h] = load_u(lane + 32 * k, h);
+            #pragma unroll
+            for (int k = 0; k < NI; ++k) step(lane + 32 * k, up[k]);
+        }
+        else
+        {
+            #pragma unroll GRR_FIN_UNROLL
+            for (int i = lane; i < LR; i += 32)
+            {
+                uint32_t u[H];
+                #pragma unroll
+                for (int h = 0; h < H; ++h) u[h] = load_u(i, h);
+                step(i, u);
             }
         }
         #pragma unroll
@@ -297,6 +324,18 @@ void gr_finalize_q8r_kernel
                 ((float4*) ((float*) mixed + (size_t) q * D))[c] = o;
         }
     }
+}
+
+// EXL3_GR_FIN2=1: the compile-time-rank finalize at LR 256 (Qwen4-35B-A3B: 1 row 116 -> 92 us; Flash-Next LR 320 measured slower); read once at first call.
+static bool gr_fin2()
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        const char* e = getenv("EXL3_GR_FIN2");
+        v = (e && *e == '1') ? 1 : 0;
+    }
+    return v == 1;
 }
 
 // Host side launch geometry, shared by the extension wrapper and the standalone microbench.
@@ -343,6 +382,18 @@ static void grr_launch_group
     else
         grr_dots_group<RT>(streams, fn, fn_scale, dots, M, D, stream, gs);
     GrrGeom g = grr_geom(D, LR, RT, max_chunks);
+    if (gr_fin2() && LR == 256)
+    {
+        #define GRR_FIN2(HALF, LRC, GSC) gr_finalize_q8r_kernel<4, RT, HALF, LRC, GSC><<<dim3(g.n_chunks), NUM_THREADS, g.smem, stream>>> \
+            (streams, dots, upt, up_scale, w, post, mixed, D, LR, g.chunk_cols, rms_eps, gs)
+        #define GRR_FIN2_GS(HALF, LRC) if (gs) GRR_FIN2(HALF, LRC, 1); else GRR_FIN2(HALF, LRC, 0)
+        #define GRR_FIN2_LR(HALF) GRR_FIN2_GS(HALF, 256)
+        if (half_out) { GRR_FIN2_LR(true); } else { GRR_FIN2_LR(false); }
+        #undef GRR_FIN2_LR
+        #undef GRR_FIN2_GS
+        #undef GRR_FIN2
+        return;
+    }
     if (half_out)
         gr_finalize_q8r_kernel<4, RT, true><<<dim3(g.n_chunks), NUM_THREADS, g.smem, stream>>>
             (streams, dots, upt, up_scale, w, post, mixed, D, LR, g.chunk_cols, rms_eps, gs);
