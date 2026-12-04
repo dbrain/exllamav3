@@ -59,10 +59,11 @@ struct QwenK4S8 { static constexpr int D = 2560, H = 4, LR = 320, NEXP = 512, TO
 struct QwenK5S8 { static constexpr int D = 2560, H = 4, LR = 320, NEXP = 512, TOPK = 10, INTER = 640, RB = 5, SB = 8; };
 struct SmallK4S8 { static constexpr int D = 256, H = 4, LR = 32, NEXP = 64, TOPK = 4, INTER = 128, RB = 4, SB = 8; };
 struct SmallK5S8 { static constexpr int D = 256, H = 4, LR = 32, NEXP = 64, TOPK = 4, INTER = 128, RB = 5, SB = 8; };
-// Qwen4-35B-A3B (qwen4_moe): routed K4 with a K4 (plain 4.0 bpw plan) or K6 (hq-style) shared expert
+// Qwen4-35B-A3B (qwen4_moe): routed K4 with a K4 (plain 4.0 bpw plan), K5, K6 (hq-style) or K8 (turboderp 4.17) shared expert
 struct Q4MoeK4S4 { static constexpr int D = 2048, H = 4, LR = 256, NEXP = 256, TOPK = 8, INTER = 512, RB = 4, SB = 4; };
 struct Q4MoeK4S5 { static constexpr int D = 2048, H = 4, LR = 256, NEXP = 256, TOPK = 8, INTER = 512, RB = 4, SB = 5; };
 struct Q4MoeK4S6 { static constexpr int D = 2048, H = 4, LR = 256, NEXP = 256, TOPK = 8, INTER = 512, RB = 4, SB = 6; };
+struct Q4MoeK4S8 { static constexpr int D = 2048, H = 4, LR = 256, NEXP = 256, TOPK = 8, INTER = 512, RB = 4, SB = 8; };
 
 MF_FN bool bits_ok(int bits)                                        { return (bits >= 2 && bits <= 6) || bits == 8; }
 

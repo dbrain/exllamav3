@@ -1,5 +1,5 @@
 """
-Fused MoE half-layer at the Qwen4-35B-A3B shape (qwen4_moe: D 2048, LR 256, 256 experts, top-8, INTER 512), routed K4 with a K4, K5 or K6 shared expert,
+Fused MoE half-layer at the Qwen4-35B-A3B shape (qwen4_moe: D 2048, LR 256, 256 experts, top-8, INTER 512), routed K4 with a K4, K5, K6 or K8 shared expert,
 and at the served Qwen3.8-Flash-Next shape (routed K4, shared K6) as the control, on synthetic weights (random trellis words, which are valid EXL3 tensors):
 
   - the shape is instantiated (exl3_moe_fused_supported)
@@ -23,6 +23,7 @@ SHAPES = {   # (D, H, LR, NEXP, TOPK, INTER, RB, SB)
     "qwen4moe-k4s4": (2048, 4, 256, 256, 8, 512, 4, 4),
     "qwen4moe-k4s5": (2048, 4, 256, 256, 8, 512, 4, 5),
     "qwen4moe-k4s6": (2048, 4, 256, 256, 8, 512, 4, 6),
+    "qwen4moe-k4s8": (2048, 4, 256, 256, 8, 512, 4, 8),
 }
 VAR_SPLIT, VAR_MV2, VAR_GLUE2 = 0x160000 | 0x1000, 0x160000 | 0x1000 | 0x200000, 0x160000 | 0x1000 | 0x400000
 TOL = 1e-2

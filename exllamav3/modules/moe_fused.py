@@ -37,8 +37,8 @@ MF9 = {"variant": int(os.environ.get("EXL3_MOE_FUSED9", "1441792"), 0), "timing"
        "glue2": os.environ.get("EXL3_MOE_GLUE2", "0") not in ("", "0")}
 
 
-# shapes (D, H, LR, NEXP, TOPK, INTER, RB, SB) with mv2 grids: Qwen3.8-Flash-Next K4/S6, Qwen4-35B-A3B K4/S4, K4/S5 and K4/S6
-MV2_SHAPES = {(2560, 4, 320, 512, 10, 640, 4, 6), (2048, 4, 256, 256, 8, 512, 4, 4), (2048, 4, 256, 256, 8, 512, 4, 5), (2048, 4, 256, 256, 8, 512, 4, 6)}
+# shapes (D, H, LR, NEXP, TOPK, INTER, RB, SB) with mv2 grids: Qwen3.8-Flash-Next K4/S6, Qwen4-35B-A3B K4/S4, K4/S5, K4/S6 and K4/S8
+MV2_SHAPES = {(2560, 4, 320, 512, 10, 640, 4, 6), (2048, 4, 256, 256, 8, 512, 4, 4), (2048, 4, 256, 256, 8, 512, 4, 5), (2048, 4, 256, 256, 8, 512, 4, 6), (2048, 4, 256, 256, 8, 512, 4, 8)}
 
 
 def mf9_variant(mv2_shape: bool) -> int:

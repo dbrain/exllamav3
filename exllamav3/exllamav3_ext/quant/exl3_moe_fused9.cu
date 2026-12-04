@@ -29,7 +29,7 @@ template <class S7, bool TM, int OCC, int INL, int ABL = 0> int grid7()
     return G;
 }
 template <class S, class B> constexpr bool IS_OR_WIDE = std::is_same_v<S, B> || std::is_same_v<S, mf::Wide<B>>;
-template <class S> constexpr bool MV2_SHAPE = IS_OR_WIDE<S, mf::QwenK4S6> || IS_OR_WIDE<S, mf::Q4MoeK4S4> || IS_OR_WIDE<S, mf::Q4MoeK4S5> || IS_OR_WIDE<S, mf::Q4MoeK4S6>;
+template <class S> constexpr bool MV2_SHAPE = IS_OR_WIDE<S, mf::QwenK4S6> || IS_OR_WIDE<S, mf::Q4MoeK4S4> || IS_OR_WIDE<S, mf::Q4MoeK4S5> || IS_OR_WIDE<S, mf::Q4MoeK4S6> || IS_OR_WIDE<S, mf::Q4MoeK4S8>;
 template <class S> struct Match7
 {
     static bool eq(int D, int H, int LR, int NEXP, int TOPK, int INTER, int RB, int SB)
@@ -168,7 +168,7 @@ void mf9_half(at::Tensor& x, const at::Tensor& fn, const at::Tensor& fn_scale, c
         XW(mf::SmallK3S4) XW(mf::SmallK3S5) XW(mf::SmallK4S4) XW(mf::SmallK4S5)
         XW(mf::QwenK4S6) XW(mf::QwenK5S6) XW(mf::SmallK4S6) XW(mf::SmallK5S6)
         XW(mf::QwenK4S8) XW(mf::QwenK5S8) XW(mf::SmallK4S8) XW(mf::SmallK5S8)
-        XW(mf::Q4MoeK4S4) XW(mf::Q4MoeK4S5) XW(mf::Q4MoeK4S6)
+        XW(mf::Q4MoeK4S4) XW(mf::Q4MoeK4S5) XW(mf::Q4MoeK4S6) XW(mf::Q4MoeK4S8)
 #undef XW
         TORCH_CHECK(false, "mf9: shape not instantiated for wide launches");
     }
@@ -200,7 +200,7 @@ void mf9_half(at::Tensor& x, const at::Tensor& fn, const at::Tensor& fn_scale, c
     X9D(mf::QwenK4S6) X9D(mf::QwenK5S6) X9D(mf::SmallK4S6) X9D(mf::SmallK5S6)
     X9D(mf::QwenK4S8) X9D(mf::QwenK5S8) X9D(mf::SmallK4S8) X9D(mf::SmallK5S8)
     X9D(mf::SmallK3S4) X9D(mf::SmallK3S5) X9D(mf::SmallK4S4) X9D(mf::SmallK4S5)
-    X9D(mf::Q4MoeK4S4) X9D(mf::Q4MoeK4S5) X9D(mf::Q4MoeK4S6)
+    X9D(mf::Q4MoeK4S4) X9D(mf::Q4MoeK4S5) X9D(mf::Q4MoeK4S6) X9D(mf::Q4MoeK4S8)
 #undef X9D
     TORCH_CHECK(false, "mf9: shape not instantiated");
 }
