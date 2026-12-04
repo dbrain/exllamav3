@@ -12,7 +12,7 @@ def _x(jobs, w):
 
 def test_caps_are_arch_keyed():
     assert ROW_INV_MAX_ROWS == (32 if torch.version.hip else 8)
-    assert B.UNION_ROWS == (32 if torch.version.hip else B.MAX_BSZN)
+    assert B.UNION_ROWS == (32 if torch.version.hip else B.MOE_R_MAX)
 
 
 @pytest.mark.parametrize("jobs", range(1, 33))
@@ -25,10 +25,10 @@ def test_slices_cover_rows_exactly(jobs, w):
     assert sl[0][0] == 0 and sl[-1][1] == rows
     assert all(a[1] == b[0] for a, b in zip(sl, sl[1:]))                    # contiguous, in order, no overlap
     for lo, hi in sl:
-        assert hi - lo <= B.MAX_BSZN                                        # each call is the exact <= 8 row kernel
+        assert hi - lo <= B.MOE_R_MAX                                        # each call is the exact <= 8 row kernel
         if rows > 1:
-            assert hi - lo >= 2 or rows <= B.MAX_BSZN                       # a lone row would take the batch-1 kernel
-        if rows > B.MAX_BSZN and w > 1:
+            assert hi - lo >= 2 or rows <= B.MOE_R_MAX                       # a lone row would take the batch-1 kernel
+        if rows > B.MOE_R_MAX and w > 1:
             assert lo % w == 0 and hi % w == 0                              # whole jobs stay in one slice
 
 

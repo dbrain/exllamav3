@@ -9,9 +9,9 @@ from ..util.tensor import to2
 from . import Module, Linear
 from .multilinear import MultiLinear
 from ..ext import exllamav3_ext as ext
-from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE
+from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ
 from dataclasses import dataclass
-from .mlp import MLP, GatedMLP, capture_out_sensitivity
+from .mlp import MLP, GatedMLP, capture_out_sensitivity, MAX_BSZN
 from .rmsnorm import RMSNorm
 from .layernorm import LayerNorm
 from .block_sparse_mlp_cpu import BlockSparseMLP_CPU
@@ -48,17 +48,17 @@ FUSED_ROWS_WIDE = int(os.environ.get("EXL3_MOE_FUSED_ROWS_WIDE", 256))
 # Deterministic (slot + gather) accumulation for the fused kernel's outputs; EXL3_MOE_FUSED_DET=0
 # restores the atomic adds
 FUSED_DET = os.environ.get("EXL3_MOE_FUSED_DET", "1") != "0"
-MAX_BSZN = 8  # must match MAX_BSZN in exllamav3_ext/libtorch/blocksparse_mlp.h
-# R-row union MoE (exl3_dec_moe_union): one kernel call carries at most MAX_BSZN (= MOE_R_MAX in exl3_dec.cu) rows; a verify step of 9..UNION_ROWS
-# rows runs as job-aligned slices of at most MAX_BSZN rows (each slice is the exact 2..8 row call, rows are independent in an MoE block).
+MOE_R_MAX = 8  # rows per exl3_dec_moe_union call: must match MOE_R_MAX in exllamav3_ext/exl3_dec.cu
+# R-row union MoE (exl3_dec_moe_union): one kernel call carries at most MOE_R_MAX rows; a verify step of 9..UNION_ROWS
+# rows runs as job-aligned slices of at most MOE_R_MAX rows (each slice is the exact 2..8 row call, rows are independent in an MoE block).
 # ROCm only (the CUDA fused kernels have their own COOP_ROWS); EXL3_ROW_INV_MAX_ROWS=8 restores the single-call cap.
-UNION_ROWS = max(MAX_BSZN, ROW_INV_MAX_ROWS) if torch.version.hip else MAX_BSZN
+UNION_ROWS = max(MOE_R_MAX, ROW_INV_MAX_ROWS) if torch.version.hip else MOE_R_MAX
 
 
 def _union_slices(x: torch.Tensor, rows: int) -> list:
-    """Row ranges (lo, hi) of the union MoE kernel calls for `rows` token rows: one call up to MAX_BSZN rows, else job-aligned slices
+    """Row ranges (lo, hi) of the union MoE kernel calls for `rows` token rows: one call up to MOE_R_MAX rows, else job-aligned slices
     (util.row_inv.job_slices). x is the MoE input (jobs, rows per job, H) of a verify forward."""
-    return job_slices(rows, int(x.shape[-2]) if x.dim() >= 3 else 1, MAX_BSZN)
+    return job_slices(rows, int(x.shape[-2]) if x.dim() >= 3 else 1, MOE_R_MAX)
 
 
 # Expert-deduplicated grouped MoE (verify batches decode each picked expert once for all of its
@@ -963,12 +963,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     self.device, (self.num_experts_per_tok, self.intermediate_size_padded), torch.half, "dec_moe_act")
                 self.dec_shf_setup()
                 # R-row union MoE (exl3_dec_moe_union): shared, per-device
-                # workspace (like dec_workspace) sized for the worst case (MAX_BSZN rows, this
+                # workspace (like dec_workspace) sized for the worst case (MOE_R_MAX rows, this
                 # layer's topk/H/I) and reused across layers -- forward calls are stream-ordered
                 # so a later layer never races an earlier one's still-in-flight kernel.
                 numex = self.num_experts_per_tok
                 Ipad = self.intermediate_size_padded
-                Ru = MAX_BSZN
+                Ru = MOE_R_MAX
                 self.dec_moe_union_out = g_tensor_cache.get(
                     self.device, (UNION_ROWS, self.hidden_size), torch.float, "dec_moe_union_out")
                 self.dec_moe_union_act = g_tensor_cache.get(
@@ -1012,7 +1012,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # graph loop's TEMP_ROWS_GRAPH requirement is larger, sharing the one cache entry per name
         # (g_tensor_cache is exact-shape-keyed and never evicts -- growing a differently-shaped
         # second entry under the same name would silently double memory forever)
-        bszn_rows = MAX_BSZN * numex
+        bszn_rows = self._bszn_cap() * numex
 
         temp_hidden = g_tensor_cache.get(device, (max(TEMP_ROWS_GRAPH * 2, bszn_rows), Hi), torch.half, "moe1_temp_hidden")
         temp_interm = g_tensor_cache.get(device, (max(TEMP_ROWS_GRAPH * 2, 2 * bszn_rows), I), self.interm_dtype, "moe1_temp_interm")
@@ -1539,6 +1539,15 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         super().unload()
 
 
+    def _bszn_cap(self) -> int:
+        # Rows the scratch of the fused decode kernels is sized for: one slot per (row, pick), at most 256
+        # slots a launch
+        return min(MAX_BSZN, 256 // self.num_experts_per_tok)
+
+    def _bszn_max(self) -> int:
+        # Rows that take the fused decode kernels
+        return min(DECODE_MAX_BSZ, self._bszn_cap())
+
     def _bc_route_arm(self) -> bool:
         """Whether a decode-sized step of this layer is nothing but its router and the fused decode kernels,
         in which case both run as one call (BC_BlockSparseMLP.run_bszN_routed). Decided at first use, when the
@@ -1631,7 +1640,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
         # Decode-sized step of a plain quantized layer: router and fused decode kernels as one call. ROCm keeps the
         # HIP decode tiers below unless EXL3_BC_ROUTED=1
-        if bsz <= MAX_BSZN and self.bc_routable is not False and _BC_ROUTED:
+        if bsz <= self._bszn_max() and self.bc_routable is not False and _BC_ROUTED:
             if self.bc_routable is None:
                 self.bc_routable = self._bc_route_arm()
             if (
@@ -1654,7 +1663,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # f_threshold-1 instead of MAX_BSZN). Expert-range shards (CPU split, TP) are masked
         # inside the kernel (out-of-range picks contribute exact zeros). Shared experts run
         # through BC_GatedMLP's own multi-row graph ahead of the kernel (see mlp.py)
-        bszn_eligible = self.bc is not None and bsz <= MAX_BSZN
+        bszn_eligible = self.bc is not None and bsz <= self._bszn_max()
 
         # Routing
         if self.router_pre_norm:
@@ -2548,7 +2557,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # inside the routed path. Keep prefill scheduling and the order of post norms / TP
         # collectives unchanged.
         shared_hidden_states = None
-        if cpu_pending is not None and bsz <= MAX_BSZN and self.shared_experts and not bc_sh_exp:
+        if cpu_pending is not None and bsz <= self._bszn_max() and self.shared_experts and not bc_sh_exp:
             shared_hidden_states = self.shared_experts.forward(x, {**params, "moe_valu": True} if _MOE_VALU else params)
 
         # CPU tail partial folds in before the post norms (nonlinear: they must see the
@@ -2699,7 +2708,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # EXL3_DEC_MOE_UNION=0 reproduces the exact earlier behavior (generic norm+router,
         # dedup MoE) for a clean A/B against it -- R sequential kernel launches here is a real
         # per-layer cost even though it's bit-exact, not a free win to force on unconditionally.
-        # Also refuse above MAX_BSZN: prefill calls this with R = chunk size (hundreds+), where
+        # Also refuse above UNION_ROWS: prefill calls this with R = chunk size (hundreds+), where
         # R sequential single-row launches would be catastrophically slower than the batched
         # prefill path this falls back to -- this is not what the flag or the kernel is for.
         if os.environ.get("EXL3_DEC_MOE_UNION", "0") == "0" or R > UNION_ROWS or not params.get("dflash_verify"):

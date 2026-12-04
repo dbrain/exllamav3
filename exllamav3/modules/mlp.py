@@ -15,12 +15,18 @@ def _rocm_silu_lim() -> bool:
 from ..constants import MAX_MLP_INTERMEDIATE
 from ..model.model_tp_alloc import TPAllocation
 from .multilinear import MultiLinear
+from .quant.exl3 import LinearEXL3
+from ..util.backend import DECODE_MAX_BSZ
 from ..util.tensor import g_tensor_cache
 from .quant.exl3 import VERIFY_FUSE, MAX_BSZN_GEMV_R, dec_workspace
 from .quant.exl3 import row_pad_pitch as _row_pad_pitch
 import os
+_FUSED_INT8_ACT_IDS = {"silu": 0, "gelu": 1, "relu2": 2}
 
-MAX_BSZN = 8  # must match MAX_BSZN in exllamav3_ext/libtorch/mlp.h and block_sparse_mlp.py
+# Rows the statics of the one-call decode paths are sized for (BC_GatedMLP, BC_BlockSparseMLP). Has to match
+# MAX_BSZN in exllamav3_ext/libtorch/mlp.h on every backend. Which batches take those paths is a separate,
+# per-backend choice: DECODE_MAX_BSZ
+MAX_BSZN = 32
 
 
 def gated_act_slopes(activation_fn: str, g: torch.Tensor, u: torch.Tensor, act_limit: float, act_limit2: float = 0.0):
@@ -922,7 +928,7 @@ class GatedMLP(Module):
                     del d_
                     continue
 
-                if self.bc is not None and bsz * q_len <= MAX_BSZN:
+                if self.bc is not None and bsz * q_len <= DECODE_MAX_BSZ:
                     d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
                     xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
                     self.bc.run_bszN(xv, d.view(xv.shape))
@@ -935,27 +941,66 @@ class GatedMLP(Module):
                             params["capture_sens"], self.gates[s], self.ups[s], self.downs[s],
                             g, u, self.activation_fn, self.act_limit
                         )
-                    if self.interm_div != 1.0:
-                        u *= 1.0 / self.interm_div   # act(g) * u is linear in u
-                    # nc2 S1-rest (EXL3_NC2_SILU_PAD, default off): silu_mul writes its rows at the down projection's
-                    # padded pitch, so the down GEMM skips its pad_copy_in (same values, bit-exact)
-                    a_pitch = 0
-                    # (only where ext.silu_mul itself runs fused_silu_mul, the kernel the pitched variant shares: ext.py)
-                    if os.environ.get("EXL3_NC2_SILU_PAD", "0") == "1" and self.activation_fn_call is ext.silu_mul and \
-                            hasattr(ext, "silu_mul_pitched") and os.environ.get("EXL3_FUSE_SILU", "1") != "0" and \
-                            (not self.act_limit or _rocm_silu_lim()) and g.dtype == u.dtype and g.dtype in (torch.half, torch.float) and \
-                            g.shape == u.shape and g.is_contiguous() and u.is_contiguous():
-                        ik = u.shape[-1]
-                        a_pitch = _row_pad_pitch(self.downs[s], ik, u.numel() // ik, params)
-                    if a_pitch:
-                        rows_ = u.numel() // ik
-                        a = torch.empty((rows_, a_pitch), dtype = torch.half, device = u.device)[:, :ik]
-                        ext.silu_mul_pitched(g, u, a, float(self.act_limit or 0.0))
-                        a = a.view(*u.shape)
+
+                    # Fused gated activation + input Hadamard + INT8 quant directly into down_proj,
+                    # skipping the large intermediate FP16 round-trip (g/u -> act -> had_quant).
+                    act_id = _FUSED_INT8_ACT_IDS.get(self.activation_fn, -1)
+                    down_lin = self.downs[s]
+                    down_inner = getattr(down_lin, "inner", None)
+                    rows = bsz * q_len
+                    if (
+                        act_id >= 0
+                        and isinstance(down_inner, LinearEXL3)
+                        and down_lin.out_features > 0
+                        and not down_lin.lora_a_tensors
+                        and not (down_lin.qmap and "capture" in params)
+                        and g.shape[-1] == down_lin.in_features
+                        and g.dtype in (torch.half, torch.float)
+                        and g.dtype == u.dtype
+                        and down_inner.can_int8_prefill(rows, params)
+                    ):
+                        gc = g.view(rows, down_inner.in_features)
+                        uc = u.view(rows, down_inner.in_features)
+                        if not gc.is_contiguous(): gc = gc.contiguous()
+                        if not uc.is_contiguous(): uc = uc.contiguous()
+                        xq = g_tensor_cache.get_scratch(gc.device, rows * down_inner.in_features, torch.int8, "int8_xq", rows).view(rows, down_inner.in_features)
+                        row_scales = g_tensor_cache.get_scratch(gc.device, rows, torch.float32, "int8_rs", rows)
+                        ext.act_mul_had_r_128_quant_int8(
+                            gc, uc, xq, row_scales, down_inner.suh, act_id, self.act_limit, 1.0 / self.interm_div
+                        )
+                        out_shape = g.shape[:-1] + (down_inner.out_features,)
+                        del g, u, gc, uc
+                        d_ = down_inner.reconstruct_igemm_quantized(xq, row_scales, out_shape, down_lin.out_dtype)
+                        if down_lin.trim_padded_out and down_lin.out_features != down_lin.out_features_unpadded:
+                            d_ = d_[..., :down_lin.out_features_unpadded].contiguous()
+                        if down_lin.pre_scale != 1.0:
+                            d_ *= down_lin.pre_scale
+                        if down_lin.softcap != 0.0:
+                            ext.softcap(d_, d_, down_lin.softcap)
+                        if down_lin.post_scale != 1.0:
+                            d_ *= down_lin.post_scale
                     else:
-                        a = torch.empty_like(u, dtype = torch.half) if self.interm_dtype != torch.half else u
-                        self.activation_fn_call(g, u, a, self.act_limit)
-                    d_ = self.downs[s].forward(a, params, torch.half if nc2_half else None)
+                        if self.interm_div != 1.0:
+                            u *= 1.0 / self.interm_div   # act(g) * u is linear in u
+                        # nc2 S1-rest (EXL3_NC2_SILU_PAD, default off): silu_mul writes its rows at the down projection's
+                        # padded pitch, so the down GEMM skips its pad_copy_in (same values, bit-exact)
+                        a_pitch = 0
+                        # (only where ext.silu_mul itself runs fused_silu_mul, the kernel the pitched variant shares: ext.py)
+                        if os.environ.get("EXL3_NC2_SILU_PAD", "0") == "1" and self.activation_fn_call is ext.silu_mul and \
+                                hasattr(ext, "silu_mul_pitched") and os.environ.get("EXL3_FUSE_SILU", "1") != "0" and \
+                                (not self.act_limit or _rocm_silu_lim()) and g.dtype == u.dtype and g.dtype in (torch.half, torch.float) and \
+                                g.shape == u.shape and g.is_contiguous() and u.is_contiguous():
+                            ik = u.shape[-1]
+                            a_pitch = _row_pad_pitch(self.downs[s], ik, u.numel() // ik, params)
+                        if a_pitch:
+                            rows_ = u.numel() // ik
+                            a = torch.empty((rows_, a_pitch), dtype = torch.half, device = u.device)[:, :ik]
+                            ext.silu_mul_pitched(g, u, a, float(self.act_limit or 0.0))
+                            a = a.view(*u.shape)
+                        else:
+                            a = torch.empty_like(u, dtype = torch.half) if self.interm_dtype != torch.half else u
+                            self.activation_fn_call(g, u, a, self.act_limit)
+                        d_ = down_lin.forward(a, params, torch.half if nc2_half else None)
 
                     if d is None: d = d_
                     else: d += d_

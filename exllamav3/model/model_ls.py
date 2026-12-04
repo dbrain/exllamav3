@@ -482,21 +482,31 @@ class Model_LSMixin(ABC):
 
     def run_section(self, x: torch.Tensor, params: dict, a: int, b: int, prefill: bool) -> torch.Tensor:
         """Run fwd_modules[a:b] of a prefill, or of a forward"""
+        from ..modules.transformer import TransformerBlock
         mods = self.fwd_modules
         if prefill:
-            for module, instance, idx in mods[a : b]:
+            for i in range(a, b):
+                module, instance, idx = mods[i]
                 params["layer_instance"] = instance
                 params["prefill"] = (idx, instance) == self.last_kv_module_idx_instance
                 x = module.prepare_for_device(x, params)
+                # Fold this block's MLP residual add into the next block's input norm (same section & device)
+                nxt = mods[i + 1][0] if i + 1 < b else None
+                params["resid_defer"] = (
+                    type(module) is TransformerBlock and type(nxt) is TransformerBlock and nxt.device == module.device
+                )
                 x = module.forward(x, params)
                 if x is None:
                     # EXL3_PF_SKIP: kv_only -- the last cache-writing module stopped after its K/V
                     # write, so there is no state left to carry into the tail modules
                     break
+            params.pop("resid_defer", None)
+            pending = params.pop("resid_pending", None)
+            if pending is not None and x is not None:
+                x += pending
             return x
 
         span = _FWD_SPAN and x.dim() >= 3 and x.shape[1] <= 8   # (batch, rows, ..): decode/verify only, not prefill chunks
-        from ..modules.transformer import TransformerBlock
         for i in range(a, b):
             module, instance, idx = mods[i]
             params["layer_instance"] = instance
@@ -512,7 +522,7 @@ class Model_LSMixin(ABC):
                 continue
             x = module.prepare_for_device(x, params)
             # A block may leave its final residual add to the next block's input norm (same device)
-            nxt = mods[i + 1][0] if i + 1 < len(mods) else None
+            nxt = mods[i + 1][0] if i + 1 < b else None
             params["resid_defer"] = (
                 type(module) is TransformerBlock and type(nxt) is TransformerBlock and nxt.device == module.device
             )

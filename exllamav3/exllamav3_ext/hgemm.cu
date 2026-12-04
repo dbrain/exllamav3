@@ -995,6 +995,7 @@ void skinny_set_w2(int64_t on) { skinny::g_w2 = on ? 1 : 0; }
 
 #endif // USE_ROCM
 
+
 void hgemm_gr
 (
     at::Tensor a,
