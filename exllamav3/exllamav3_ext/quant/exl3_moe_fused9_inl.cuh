@@ -327,8 +327,8 @@ __device__ __forceinline__ float tk2_value(const uint32_t ukey)
     return __half2float(__ushort_as_half((unsigned short) u));
 }
 
-template <class S>
-__device__ __forceinline__ void ph_topk_tail9(const Params& p, Smem<S>& s)
+template <class S, class SM = Smem<S>>
+__device__ __forceinline__ void ph_topk_tail9(const Params& p, SM& s)
 {
     MF_DIMS
     const int R = p.R;

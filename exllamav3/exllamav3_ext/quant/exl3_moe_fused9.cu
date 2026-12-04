@@ -13,6 +13,8 @@
 #include "exl3_moe_fused9.cuh"
 #include <algorithm>
 #include <type_traits>
+#include <utility>
+#include <cstdio>
 
 // core9: torch.ops.mf9.half (mf7 kernel + cache touches), same arguments and workspace layout as exl3_moe_fused_half (Qwen shape only), plus `timing` (1 = phase stamps into seldbg).
 namespace {
@@ -26,6 +28,7 @@ template <class S7, bool TM, int OCC, int INL, int ABL = 0> int grid7()
     }();
     return G;
 }
+template <class S> constexpr bool MV2_SHAPE = std::is_same_v<S, mf::QwenK4S6> || std::is_same_v<S, mf::Wide<mf::QwenK4S6>>;
 template <class S> struct Match7
 {
     static bool eq(int D, int H, int LR, int NEXP, int TOPK, int INTER, int RB, int SB)
@@ -33,7 +36,7 @@ template <class S> struct Match7
 };
 template <class S7, bool TM, int OCC, int INL, int ABL = 0> void launch7(const at::Tensor& x, const at::Tensor& fn, const at::Tensor& fn_scale, const at::Tensor& upt, const at::Tensor& up_scale,
                                 const at::Tensor& w_h, const at::Tensor& router, const at::Tensor& sgate, const at::Tensor& wt, const at::Tensor& svt,
-                                at::Tensor& ws, double rms_eps, int native, int R, int vmask, hipStream_t stream)
+                                at::Tensor& ws, double rms_eps, int native, int R, int vmask, bool mv2, hipStream_t stream)
 {
     using DM = mf::Dm<S7>;
     TORCH_CHECK(R >= 1 && R <= mf::TRows<S7>::v, "mf9: rows exceed this instantiation");
@@ -67,8 +70,33 @@ template <class S7, bool TM, int OCC, int INL, int ABL = 0> void launch7(const a
         mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 0><<<p.G, mf::THREADS, 0, stream>>>(p, vmask);
         mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 1><<<p.G, mf::THREADS, 0, stream>>>(p, vmask);
         mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 2><<<p.G, mf::THREADS, 0, stream>>>(p, vmask);
-        mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 3><<<p.G, mf::THREADS, 0, stream>>>(p, vmask);
-        mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 4><<<p.G, mf::THREADS, 0, stream>>>(p, vmask);
+        if (mv2)
+        {
+            if constexpr (MV2_SHAPE<S7>)
+            {
+                mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 6><<<1, mf::THREADS, 0, stream>>>(p, vmask);
+                // EXL3_MOE_MV2_TPW=<gate/up>,<down> tiles per wave (A/B): gate/up 1 or 2, down 1, 2 or 4
+                static const std::pair<int, int> tpw = [] {
+                    int g = 1, d = 1; const char* e = getenv("EXL3_MOE_MV2_TPW");
+                    if (e) sscanf(e, "%d,%d", &g, &d);
+                    TORCH_CHECK((g == 1 || g == 2) && (d == 1 || d == 2 || d == 4), "EXL3_MOE_MV2_TPW: gate/up 1|2, down 1|2|4");
+                    return std::make_pair(g, d);
+                }();
+                const dim3 blk(mf9::mv2::WPB * 32);
+                const size_t lg = mf9::mv2::gateup_lds<S7>(R), ld = mf9::mv2::down_lds<S7>(R);
+                if (tpw.first == 1) { mf9::mv2::gateup_kernel<S7, ABL, 1><<<mf9::mv2::gateup_grid<S7>(R, 1), blk, lg, stream>>>(p); }
+                else { mf9::mv2::gateup_kernel<S7, ABL, 2><<<mf9::mv2::gateup_grid<S7>(R, 2), blk, lg, stream>>>(p); }
+                if (tpw.second == 1) { mf9::mv2::down_kernel<S7, ABL, 1><<<mf9::mv2::down_grid<S7>(R, 1), blk, ld, stream>>>(p); }
+                else if (tpw.second == 2) { mf9::mv2::down_kernel<S7, ABL, 2><<<mf9::mv2::down_grid<S7>(R, 2), blk, ld, stream>>>(p); }
+                else { mf9::mv2::down_kernel<S7, ABL, 4><<<mf9::mv2::down_grid<S7>(R, 4), blk, ld, stream>>>(p); }
+            }
+            else TORCH_CHECK(false, "mf9: mv2 (0x200000) is instantiated for the K4/S6 shape only");
+        }
+        else
+        {
+            mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 3><<<p.G, mf::THREADS, 0, stream>>>(p, vmask);
+            mf9::moe_fused9s_kernel<S7, (bool) INL, ABL, 4><<<p.G, mf::THREADS, 0, stream>>>(p, vmask);
+        }
         // EXL3_MOE_COMBINE_SPLIT=0: the combine stage runs as the G-block stage-5 kernel again (A/B)
         static const bool cmb_own = [] { const char* e = getenv("EXL3_MOE_COMBINE_SPLIT"); return !e || atoi(e) != 0; }();
         if (cmb_own) { mf9::moe_combine9s_kernel<S7><<<DM::CMB_BLOCKS * R, 384, 0, stream>>>(p); }
@@ -76,6 +104,7 @@ template <class S7, bool TM, int OCC, int INL, int ABL = 0> void launch7(const a
     }
     else
     {
+        TORCH_CHECK(!mv2, "mf9: mv2 (0x200000) needs the split launches (0x160000)");
         if (OCC) { mf9::moe_fused9o_kernel<S7, TM, (bool) INL, ABL><<<p.G, mf::THREADS, 0, stream>>>(p, vmask); }
         else { mf9::moe_fused9_kernel<S7, TM, (bool) INL, ABL><<<p.G, mf::THREADS, 0, stream>>>(p, vmask); }
     }
@@ -95,8 +124,8 @@ void mf9_half(at::Tensor& x, const at::Tensor& fn, const at::Tensor& fn_scale, c
     TORCH_CHECK(fn.dtype() == at::kChar && upt.dtype() == at::kChar && fn_scale.dtype() == at::kFloat && up_scale.dtype() == at::kFloat, "mf9: dtypes");
     TORCH_CHECK(w_h.dtype() == at::kHalf && router.dtype() == at::kHalf && sgate.dtype() == at::kHalf && ws.dtype() == at::kByte, "mf9: dtypes 2");
     TORCH_CHECK(native == 0 || native == 1, "mf9: native flag");
-#define L7A(SH, TMV, OCCV, INLV, ABLV) launch7<SH, TMV, OCCV, INLV, ABLV>(x, fn, fn_scale, upt, up_scale, w_h, router, sgate, wt, svt, ws, rms_eps, (int) native, R, (int) (variant & 0xffff), stream)
-#define L7(SH, TMV, OCCV, INLV) launch7<SH, TMV, OCCV, INLV>(x, fn, fn_scale, upt, up_scale, w_h, router, sgate, wt, svt, ws, rms_eps, (int) native, R, (int) (variant & 0xffff), stream)
+#define L7A(SH, TMV, OCCV, INLV, ABLV) launch7<SH, TMV, OCCV, INLV, ABLV>(x, fn, fn_scale, upt, up_scale, w_h, router, sgate, wt, svt, ws, rms_eps, (int) native, R, (int) (variant & 0xffff), (variant & 0x200000) != 0, stream)
+#define L7(SH, TMV, OCCV, INLV) launch7<SH, TMV, OCCV, INLV>(x, fn, fn_scale, upt, up_scale, w_h, router, sgate, wt, svt, ws, rms_eps, (int) native, R, (int) (variant & 0xffff), (variant & 0x200000) != 0, stream)
     // moe8: 5..8 rows in one launch (wide instantiation: row windows in the front end, units of <= 4 rows in the back end). Served variant only (six stage launches; the one-kernel variants spill at 8 rows).
     if (R > mf::MAXR)
     {
@@ -129,6 +158,11 @@ void mf9_half(at::Tensor& x, const at::Tensor& fn, const at::Tensor& fn_scale, c
     // ablation arms (timing only, garbage values by design, no index depends on them): variant bits 0x100 no decode, 0x200 every slice re-reads slice 0 (K4/S5 only)
     if (Match7<mf::QwenK4S5>::eq(D, H, LR, NEXP, TOPK, INTER, RB, SB) && (variant & 0x300) && timing) { TORCH_CHECK((variant & 0x70000) == 0x60000, "mf9: ablation needs 0x60000");
         switch ((variant >> 8) & 3) { case 1: L7A(mf::QwenK4S5, true, 2, 1, 1); break; case 2: L7A(mf::QwenK4S5, true, 2, 1, 2); break; default: L7A(mf::QwenK4S5, true, 2, 1, 3); } return; }
+    // served split launches at the prod shape (K4/S6): 0x100 no decode, 0x200 no DRAM stream, 0x300 both (garbage values); 0x400 two-u24 hash multiply, 0x800 packed 16-bit hash (bit-identical)
+    if (Match7<mf::QwenK4S6>::eq(D, H, LR, NEXP, TOPK, INTER, RB, SB) && (variant & 0xf00) && (variant & 0x1f0000) == 0x160000 && !timing) {
+        switch ((variant >> 8) & 0xf) { case 8: L7A(mf::QwenK4S6, false, 4, 1, 16); break; case 1: L7A(mf::QwenK4S6, false, 4, 1, 1); break; case 2: L7A(mf::QwenK4S6, false, 4, 1, 2); break;
+                                      case 3: L7A(mf::QwenK4S6, false, 4, 1, 3); break; case 4: L7A(mf::QwenK4S6, false, 4, 1, 8); break;
+                                      default: TORCH_CHECK(false, "mf9: ablation bits 0x100..0x800, one arm at a time"); } return; }
     X9D(mf::QwenK3S4) X9D(mf::QwenK3S5) X9D(mf::QwenK4S4) X9D(mf::QwenK4S5)
     X9D(mf::QwenK6S6) X9D(mf::SmallK6S6)
     X9D(mf::QwenK4S6) X9D(mf::QwenK5S6) X9D(mf::SmallK4S6) X9D(mf::SmallK5S6)

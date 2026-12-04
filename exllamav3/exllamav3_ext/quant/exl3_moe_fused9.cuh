@@ -317,7 +317,7 @@ __global__ __launch_bounds__(THREADS) __attribute__((amdgpu_num_vgpr(192))) void
 
 // Split launches. The same phases and the same block partition as body9 (G = two blocks per WGP), but every grid barrier is a kernel boundary,
 // so no block ever waits for another one and residency does not matter (a desktop client sharing the iGPU cannot stall or corrupt the step).
-// Stage 0 dots | 1 finalize | 2 router | 3 top-k + gate/up | 4 down | 5 combine. The top-k result crosses the boundaries through seldbg (selected experts and weights, written by block 0 of stage 3).
+// Stage 0 dots | 1 finalize | 2 router | 3 top-k + gate/up | 4 down | 5 combine | 6 top-k alone (mv2, exl3_moe_mv2.cuh). The top-k result crosses the boundaries through seldbg (selected experts and weights, written by block 0 of stage 3).
 template <class S, bool INL, int ABL, int STAGE>
 __device__ __forceinline__ void body9s(const Params& p, int vm)
 {
@@ -336,6 +336,12 @@ __device__ __forceinline__ void body9s(const Params& p, int vm)
         ph_gateup9<S, ABL>(p, s);
     }
     if constexpr (STAGE == 4) { topk_restore9<S>(p, s); ph_down9<S, ABL>(p, s); }
+    if constexpr (STAGE == 6)   // mv2: top-k alone (one block); gate/up and down run as the mv2 grids
+    {
+        ph_topk9<S>(p, s, vm);
+        if (threadIdx.x < p.R * S::TOPK) p.seldbg[threadIdx.x] = s.sel[threadIdx.x];
+        if (threadIdx.x < p.R * S::TOPK) p.seldbg[sel_wt_base(TRows<S>::v) + threadIdx.x] = (int) __half_as_ushort(s.wt[threadIdx.x]);
+    }
     if constexpr (STAGE == 5) { topk_restore9<S>(p, s); ph_combine9<S>(p, s); }
     asm volatile("" :: "v"(sink));
 }
@@ -406,3 +412,4 @@ __global__ __launch_bounds__(384) void moe_combine9s_kernel(Params p)
 
 }  // namespace mf9
 #endif
+#include "exl3_moe_mv2.cuh"

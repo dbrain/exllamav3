@@ -1,6 +1,6 @@
 #pragma once
 // core7: matvec phases (core5's gate/up and down) with compile-time ablation / decode variants. ABL bits: 1 = no trellis decode, 2 = every slice re-reads slice 0
-// (no DRAM stream), 8 = hash multiply as two v_mul_u32_u24 + shift-add (bit-identical: all window states are 16 bit). ABL = 0 is core5's body.
+// (no DRAM stream), 8 = hash multiply as two v_mul_u32_u24 + shift-add (bit-identical: all window states are 16 bit), 16 = K4 hash as packed 16-bit multiplies (bit-identical). ABL = 0 is core5's body.
 // Generated from exl3_moe_fused.cuh (names mf_tile -> mf7_tile ...); ablated kernels compute garbage on purpose and are used for timing only.
 namespace mf7_mv {
 __device__ __forceinline__ uint32_t sad_u8_c7(uint32_t p, uint32_t addend)   // same instruction as exl3_sad_u8_ (V_SAD_U8(p, 0, addend))
@@ -9,16 +9,20 @@ __device__ __forceinline__ uint32_t sad_u8_c7(uint32_t p, uint32_t addend)   // 
     asm("v_sad_u8 %0, %1, %2, %3" : "=v"(u) : "v"(p), "n"(0), "n"(addend));
     return u;
 }
-__device__ __forceinline__ uint32_t hash_m24(uint32_t x)            // == x * 0x83DCD12D (mod 2^32) for x < 2^24
+// == x * 0x83DCD12D (mod 2^32) for x < 2^24, as three full-rate ops; asm because the compiler folds the C form back into v_mul_lo_u32 (quarter rate)
+__device__ __forceinline__ uint32_t hash_m24(uint32_t x)
 {
-    return __umul24(x, 0xDCD12Du) + (__umul24(x, 0x83u) << 24);
+    uint32_t lo, hi, h;
+    asm("v_mul_u32_u24 %0, %1, 0xdcd12d" : "=v"(lo) : "v"(x));
+    asm("v_mul_u32_u24 %0, 0x83, %1" : "=v"(hi) : "v"(x));
+    asm("v_lshl_add_u32 %0, %1, 24, %2" : "=v"(h) : "v"(hi), "v"(lo));
+    return h;
 }
 __device__ __forceinline__ half2 dec_pair_m24(uint32_t x0, uint32_t x1)
 {
     x0 = hash_m24(x0); x1 = hash_m24(x1);
-    const uint32_t sum1 = sad_u8_c7(x1, 0x6400u);
-    const uint32_t sum0 = sad_u8_c7(x0, 0x6400u);
-    const uint32_t packed = (sum1 << 16) + sum0;
+    uint32_t packed;
+    asm("v_sad_hi_u8 %0, %1, 0, %2" : "=v"(packed) : "v"(x1), "v"(sad_u8_c7(x0, 0x64006400u)));
     half2 k_inv_h2 = __half2half2(__ushort_as_half(0x1eee));
     half2 k_bias_h2 = __half2half2(__ushort_as_half(0xc931));
     half_uint16 h0((uint16_t) packed);
@@ -47,10 +51,37 @@ __device__ __forceinline__ void dq8_regs_4bits_m24(uint32_t a, uint32_t b, FragB
     BFE16_IMM(w1, s, 4); BFE16_IMM(w0, s, 8);
     decode8_m24(w0, w1, w2, w3, w4, w5, w6, w7, f0, f1);
 }
+// pk16: x * 0x83DCD12D (mod 2^32) for two 16-bit states packed in one word, as x * 0xD12D + ((x * 0x83DC) mod 2^16) << 16:
+// one packed 16-bit multiply and two u16 multiply-adds (all full rate) instead of two quarter-rate v_mul_lo_u32. Bit-identical.
+__device__ __forceinline__ void hash_pair_pk16(uint32_t xp, uint32_t& h_lo, uint32_t& h_hi)
+{
+    uint32_t q, t;
+    asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(q) : "v"(xp), "s"(0x83dc83dcu));
+    asm("v_mad_u32_u16 %0, %1, %2, 0" : "=v"(t) : "v"(xp), "s"(0xd12du));
+    asm("v_mad_u32_u16 %0, %1, %2, %3 op_sel:[1,0,0,0]" : "=v"(h_hi) : "v"(xp), "s"(0xd12du), "v"(q & 0xffff0000u));
+    h_lo = (q << 16) + t;
+}
+__device__ __forceinline__ half2 dec_pair_hashed(uint32_t h0, uint32_t h1)
+{
+    uint32_t packed;
+    asm("v_sad_hi_u8 %0, %1, 0, %2" : "=v"(packed) : "v"(h1), "v"(sad_u8_c7(h0, 0x64006400u)));
+    return __hfma2(__builtin_bit_cast(half2, packed), __half2half2(__ushort_as_half(0x1eee)), __half2half2(__ushort_as_half(0xc931)));
+}
+// dq8_regs_4bits with the windows taken in (w_i, w_i+4) pairs: (a:b) >> 4k holds w_(7-k) in its low and w_(3-k) in its high half
+__device__ __forceinline__ void dq8_regs_4bits_pk16(uint32_t a, uint32_t b, FragB& f0, FragB& f1)
+{
+    uint32_t h[8];
+    hash_pair_pk16(b, h[7], h[3]);
+    hash_pair_pk16(__builtin_amdgcn_alignbit(a, b, 4), h[6], h[2]);
+    hash_pair_pk16(__builtin_amdgcn_alignbit(a, b, 8), h[5], h[1]);
+    hash_pair_pk16(__builtin_amdgcn_alignbit(a, b, 12), h[4], h[0]);
+    f0[0] = dec_pair_hashed(h[0], h[1]); f0[1] = dec_pair_hashed(h[2], h[3]);
+    f1[0] = dec_pair_hashed(h[4], h[5]); f1[1] = dec_pair_hashed(h[6], h[7]);
+}
 }  // namespace mf7_mv
 namespace mf7 {
 using namespace mf;
-using mf7_mv::dq8_regs_2bits_m24; using mf7_mv::dq8_regs_4bits_m24;
+using mf7_mv::dq8_regs_2bits_m24; using mf7_mv::dq8_regs_4bits_m24; using mf7_mv::dq8_regs_4bits_pk16;
 template <int BITS, bool CF32, int RW, int KS, int ABL>
 __device__ __forceinline__ void mf7_tile(const uint32_t* __restrict__ A32, const uint32_t* __restrict__ Bt, long ss, void* __restrict__ C,
                                         int size_n, int tile, float* red, int wave, int lane)
@@ -108,10 +139,12 @@ __device__ __forceinline__ void mf7_tile(const uint32_t* __restrict__ A32, const
                     for (int t = 0; t < 4; ++t)
                     {
                         if constexpr ((ABL & 1) != 0)
-                        {   // ablation: no trellis decode, the words themselves stand in for the decoded halves
-                            f0[t][0] = __builtin_bit_cast(half2, wa[u][t & 1]); f0[t][1] = __builtin_bit_cast(half2, wa[u][1 + (t & 1)] ^ (uint32_t) t);
-                            f1[t][0] = __builtin_bit_cast(half2, wa[u][(t + 1) & 1] + 0x1234u); f1[t][1] = __builtin_bit_cast(half2, wa[u][1 + ((t + 1) & 1)]);
+                        {   // ablation: no trellis decode, the words themselves stand in for the decoded halves; every loaded word is consumed so no load is narrowed away
+                            const uint32_t x = wa[u][t % NWD], y = wa[u][(t + 4) % NWD];
+                            f0[t][0] = __builtin_bit_cast(half2, x); f0[t][1] = __builtin_bit_cast(half2, y);
+                            f1[t][0] = __builtin_bit_cast(half2, x ^ y); f1[t][1] = __builtin_bit_cast(half2, x + y);
                         }
+                        else if constexpr ((ABL & 16) != 0 && BITS == 4) dq8_regs_4bits_pk16(wa[u][t], wa[u][t + 1], f0[t], f1[t]);
                         else if constexpr ((ABL & 8) != 0 && BITS == 2) dq8_regs_2bits_m24(wa[u][t >> 1], wa[u][1 + (t >> 1)], t << 3, f0[t], f1[t]);
                         else if constexpr ((ABL & 8) != 0 && BITS == 4) dq8_regs_4bits_m24(wa[u][t], wa[u][t + 1], f0[t], f1[t]);
                         else if constexpr (BITS == 2) exl3_gemv_ns::dq8_regs_2bits<2>(wa[u][t >> 1], wa[u][1 + (t >> 1)], t << 3, f0[t], f1[t]);

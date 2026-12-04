@@ -696,8 +696,8 @@ __device__ void ph_topk(const Params& p, Smem<S>& s)
 // Segments (one (unit, proj) pair for gate/up, one unit for down) are processed two at a time with two A buffers, so the wave-strided
 // tile list spans both and the block never idles between segments. The tile list is split between blocks by cost (idx.h split_tile).
 struct Seg { int unit, proj, rows, p0, e; bool shared; const half* const* sv; };
-template <class S>
-__device__ __forceinline__ Seg seginfo(const Params& p, const Smem<S>& s, int seg, bool two_proj)
+template <class S, class SM = Smem<S>>
+__device__ __forceinline__ Seg seginfo(const Params& p, const SM& s, int seg, bool two_proj)
 {
     using DM = Dm<S>;
     Seg g; g.unit = two_proj ? seg >> 1 : seg; g.proj = two_proj ? (seg & 1) : 0; g.shared = g.unit == s.ngroups; g.e = 0;
