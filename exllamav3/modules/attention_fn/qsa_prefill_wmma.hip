@@ -4,7 +4,8 @@
 // tile is gathered from global memory once for all rows), prefetches the next K tile / this V tile in registers behind the matrix work, and
 // stages V transposed in LDS. Own code: the union is built in LDS (bitonic sort + dedupe) from the per-row index lists, rows keep their own
 // selection through a per-(block, row) validity mask, softmax is online per (row, head) column in fp32.
-// Block = 4 rows x 12 heads = 48 columns = 3 WMMA column tiles. Selection lists are 520 groups of 4 consecutive tokens (one 4-token block each).
+// Block = 4 rows x GRP heads (12 for Qwen3.8-Flash-Next, 8 for Qwen4-35B-A3B) = NCOL columns = NCT WMMA column tiles. Selection lists are
+// 520 groups of 4 consecutive tokens (one 4-token block each).
 // Fragment layout (gfx1151): A: lane l, elem r -> A[l & 15][r]; B: lane l, elem r -> B[r][l & 15]; C: lane l, reg r -> C[2r + (l >> 4)][l & 15]
 // MEMORY SAFETY: global addresses are clamped (TOKC, PGC, row clamp); stores are guarded by the row bound.
 #include <hip/hip_runtime.h>
@@ -16,13 +17,20 @@ typedef float v8f __attribute__((ext_vector_type(8)));
 typedef uint32_t v4u __attribute__((ext_vector_type(4)));
 
 #define HD 256
-#define GRP 12
+#ifndef GRP
+#define GRP 12              // q heads per kv head
+#endif
 #define NKV 2
 #define PAGE 256
 #define KPAD 2080
 #define NGRP (KPAD / 4)        // 520 groups of 4 tokens per row
 #define NR 4                   // rows per block
-#define NCOL 48
+#define NCOL (NR * GRP)
+#define NCT (NCOL / 16)        // WMMA column tiles; score waves = 2 * NCT (one per tile and head-dim half)
+#define HALF (NCOL / 2)        // epilogue stages the output in two halves of columns
+#if NCOL % 16 != 0 || NCT > 3              // sP (NCOL * LDT halves) ends where sSp starts at NCT = 3
+#error "qsa_prefill_wmma: GRP must give 1..3 whole column tiles"
+#endif
 #define LDQ 264                // q / K / out pitch (halves)
 #define LDT 24                 // V^T and P pitch (halves): 16 keys + pad
 #define SORTN 4096
@@ -139,18 +147,18 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
     // ---- q B fragments of this wave (column tile ct, half dh of the head dim) straight from global ----
     v16h qf[8];
     {
-        const int ctq = w % 3, dhq = w / 3, colq = 16 * ctq + n, rhoq = colq / GRP, hq = colq - rhoq * GRP;
+        const int ctq = w % NCT, dhq = w / NCT, colq = 16 * ctq + n, rhoq = colq / GRP, hq = colq - rhoq * GRP;
         const int rowq = min(row0 + rhoq, R - 1);
 #pragma unroll
-        for (int ks = 0; ks < 8; ++ks) qf[ks] = (w < 6) ? ld16h(q + IX_Q(rowq, g * GRP + hq, 16 * (dhq * 8 + ks), q_stride)) : (v16h) {0};
+        for (int ks = 0; ks < 8; ++ks) qf[ks] = (w < 2 * NCT) ? ld16h(q + IX_Q(rowq, g * GRP + hq, 16 * (dhq * 8 + ks), q_stride)) : (v16h) {0};
     }
     sync_lds();   // sort buffer dead before the first K tile lands in the same LDS
 
-    v8f acc[2][3];
+    v8f acc[2][NCT];
 #pragma unroll
     for (int a = 0; a < 2; ++a)
 #pragma unroll
-        for (int b = 0; b < 3; ++b) acc[a][b] = (v8f) {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int b = 0; b < NCT; ++b) acc[a][b] = (v8f) {0, 0, 0, 0, 0, 0, 0, 0};
     float m = -__builtin_inff(), l = 0.0f;
     const float sl2 = scale * 1.44269504088896341f;
     const int kk = tid & 15, dch = tid >> 4;
@@ -195,8 +203,8 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
         if (i + 1 < ntile) load_tile(i + 1, kn0, kn1, vn0, vn1);   // whole next tile in flight behind this tile's work
         sync_lds();                                              // K tile and V^T visible
         v8f S = (v8f) {0, 0, 0, 0, 0, 0, 0, 0};
-        if (w < 6) {                                             // scores: wave = (column tile, half of the head dim)
-            const int ct = w % 3, dh = w / 3;
+        if (w < 2 * NCT) {                                       // scores: wave = (column tile, half of the head dim)
+            const int ct = w % NCT, dh = w / NCT;
 #pragma unroll
             for (int ks = 0; ks < 8; ++ks) {
                 const int kq = dh * 8 + ks;
@@ -207,7 +215,7 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
             if (dh) *(v8f*) (sSp + (ct * 32 + lane) * 8) = S;
         }
         sync_lds();                                              // partial scores of the second head-dim half
-        if (w < 3) {
+        if (w < NCT) {
             S += *(const v8f*) (sSp + (w * 32 + lane) * 8);
             const int col = 16 * w + n, rho = col / GRP;
             float s[8], mx = -__builtin_inff();
@@ -238,15 +246,15 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
         }
         sync_lds();                                              // P, alpha; K tile no longer read
         {
-            float al[3];
-            v16h Bp[3];
+            float al[NCT];
+            v16h Bp[NCT];
 #pragma unroll
-            for (int ct = 0; ct < 3; ++ct) { al[ct] = sAlpha[16 * ct + n]; Bp[ct] = ld16h(sP + (16 * ct + n) * LDT); }
+            for (int ct = 0; ct < NCT; ++ct) { al[ct] = sAlpha[16 * ct + n]; Bp[ct] = ld16h(sP + (16 * ct + n) * LDT); }
 #pragma unroll
             for (int dt = 0; dt < 2; ++dt) {
                 const v16h A = ld16h(sV + (16 * (2 * w + dt) + n) * LDT);
 #pragma unroll
-                for (int ct = 0; ct < 3; ++ct) {
+                for (int ct = 0; ct < NCT; ++ct) {
                     v8f c = acc[dt][ct] * al[ct];
 #ifndef NOPV
                     acc[dt][ct] = wmma(A, Bp[ct], c);
@@ -263,26 +271,26 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
         if (i + 1 < ntile) tile(i + 1, kb0, kb1, vb0, vb1, ka0, ka1, va0, va1);
     }
 
-    // ---- epilogue: acc / l, staged in LDS in two halves of 24 columns, coalesced stores ----
-    if (w < 3 && hh == 0) sL[16 * w + n] = l;
+    // ---- epilogue: acc / l, staged in LDS in two halves of HALF columns, coalesced stores ----
+    if (w < NCT && hh == 0) sL[16 * w + n] = l;
     half_t* sO = (half_t*) sBig;
     for (int ph = 0; ph < 2; ++ph) {
         sync_lds();
 #pragma unroll
         for (int dt = 0; dt < 2; ++dt)
 #pragma unroll
-            for (int ct = 0; ct < 3; ++ct) {
+            for (int ct = 0; ct < NCT; ++ct) {
                 const int col = 16 * ct + n;
-                if (col / 24 == ph) {
+                if (col / HALF == ph) {
                     const float lv = sL[col];
 #pragma unroll
                     for (int r = 0; r < 8; ++r)
-                        sO[(col - 24 * ph) * LDQ + 16 * (2 * w + dt) + 2 * r + hh] = (half_t) (lv > 0.0f ? acc[dt][ct][r] / lv : 0.0f);
+                        sO[(col - HALF * ph) * LDQ + 16 * (2 * w + dt) + 2 * r + hh] = (half_t) (lv > 0.0f ? acc[dt][ct][r] / lv : 0.0f);
                 }
             }
         sync_lds();
-        for (int c = tid; c < 24 * 32; c += 256) {
-            const int cl = c >> 5, ch = c & 31, col = cl + 24 * ph, rho = col / GRP, h = col - rho * GRP;
+        for (int c = tid; c < HALF * 32; c += 256) {
+            const int cl = c >> 5, ch = c & 31, col = cl + HALF * ph, rho = col / GRP, h = col - rho * GRP;
             const int row = row0 + rho;
             if (row < R) *(v4u*) (o + IX_O(row, g * GRP + h, ch * 8, o_stride)) = *(const v4u*) (sO + cl * LDQ + ch * 8);
         }

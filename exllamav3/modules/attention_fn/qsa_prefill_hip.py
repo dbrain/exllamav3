@@ -36,6 +36,18 @@ def wmma_enabled() -> bool:
     if "wmma_default" not in _state: _state["wmma_default"] = bool(torch.version.hip) and _arch() in _WMMA_DEFS
     return _state["wmma_default"]
 
+# head groupings the WMMA kernel is built for (GRP q heads per kv head): Qwen3.8-Flash-Next 24 / 2, Qwen4-35B-A3B 16 / 2
+_WMMA_GRPS = (12, 8)
+
+def wmma_shape_ok(n_q_heads, n_kv_heads, head_dim, page_size, k_pad) -> bool:
+    return (n_kv_heads, head_dim, page_size, k_pad) == (2, 256, 256, 2080) and n_q_heads % 2 == 0 and n_q_heads // 2 in _WMMA_GRPS
+
+def pf_kernel(n_q_heads, n_kv_heads, head_dim, page_size, k_pad):
+    """The fp16 sparse prefill kernel for this shape, or None (Triton)"""
+    if wmma_enabled() and wmma_shape_ok(n_q_heads, n_kv_heads, head_dim, page_size, k_pad): return qsa_prefill_wmma
+    if (n_q_heads, n_kv_heads, head_dim, page_size, k_pad) == (24, 2, 256, 256, 2080): return qsa_prefill_hip
+    return None
+
 def _threads(src_path, defs):
     if src_path != _SRC_DS: return 32
     nw = re.search(r"\bNW=(\d+)", defs)
@@ -121,7 +133,7 @@ def qsa_prefill_hip(q, k, v, indices, sm_scale, block_table, page_size, out = No
 def qsa_prefill_wmma(q, k, v, indices, sm_scale, block_table, page_size, out = None, defs = None):
     """Same contract as qsa_prefill_hip with a 1-D block table; fp16-rounding-level differences (softmax / accumulation order)."""
     R, H, hd = q.shape
-    assert (H, hd, k.shape[1], page_size, indices.shape[1]) == (24, 256, 2, 256, 2080), "qsa_prefill_wmma: Qwen shape only"
+    assert wmma_shape_ok(H, k.shape[1], hd, page_size, indices.shape[1]), "qsa_prefill_wmma: unsupported shape"
     assert q.dtype == k.dtype == v.dtype == torch.half and q.stride(2) == 1 and q.stride(1) == hd
     assert k.stride(1) == hd and k.stride(2) == 1 and k.stride() == v.stride() and indices.is_contiguous() and indices.dtype == torch.int32
     assert indices.shape[0] == R and R >= 1
@@ -132,7 +144,7 @@ def qsa_prefill_wmma(q, k, v, indices, sm_scale, block_table, page_size, out = N
     ntok = k.shape[0]
     assert v.shape[0] == ntok
     if defs is None: defs = _WMMA_DEFS.get(_arch(), "")
-    fn = _load(_SRC_WMMA, defs)
+    fn = _load(_SRC_WMMA, f"{defs} GRP={H // 2}".strip())
     cargs = [ctypes.c_void_p(a.data_ptr()) for a in (q, k, v, block_table, indices, out)] + \
             [ctypes.c_int(x) for x in (q.stride(0), out.stride(0), k.stride(0), ntok, block_table.shape[-1], R)] + [ctypes.c_float(sm_scale)]
     params = (ctypes.c_void_p * len(cargs))(*[ctypes.cast(ctypes.byref(a), ctypes.c_void_p) for a in cargs])

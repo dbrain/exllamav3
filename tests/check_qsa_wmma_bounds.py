@@ -1,4 +1,5 @@
-"""CPU bounds check for qsa_prefill_wmma.hip (no GPU). usage: python tests/check_qsa_wmma_bounds.py [file.hip]
+"""CPU bounds check for qsa_prefill_wmma.hip (no GPU), at every head grouping it is built for (GRP 12 and 8).
+usage: python tests/check_qsa_wmma_bounds.py [file.hip]
  1. static: every global dereference of q / kc / vc / bt / idx / o goes through an IX_* macro, the o store is row-guarded,
     K/V token and page are clamped (TOKC / PGC), q and idx rows are clamped with min(.., R - 1).
  2. replay: macros are taken from the source text; every global access of the kernel (idx int4 loads, q fragments, K/V gathers
@@ -21,7 +22,8 @@ def mk(name):
     body = body.replace("(int64_t)", "")
     return eval("lambda " + ",".join(args) + ": " + body, dict(consts, min=min, max=max))
 IX_Q, IX_O, IX_IDX, IX_KV, PGC, TOKC = [mk(n) for n in ("IX_Q", "IX_O", "IX_IDX", "IX_KV", "PGC", "TOKC")]
-HD, GRP, PAGE, KPAD, NR, NGRP, MAXU = [consts[k] for k in ("HD", "GRP", "PAGE", "KPAD", "NR", "NGRP", "MAXU")]
+HD, PAGE, KPAD, NR, NGRP, MAXU = [consts[k] for k in ("HD", "PAGE", "KPAD", "NR", "NGRP", "MAXU")]
+GRPS = (12, 8)
 
 # ---- part 1: static
 body = src[src.index('extern "C" __global__'):]
@@ -38,13 +40,16 @@ BIG = int(re.search(r"sBig\[(\d+)\]", body).group(1))
 LDQ, LDT, SORTN = consts["LDQ"], consts["LDT"], consts["SORTN"]
 offs = {"sKV": 8448, "sV": 8448 + 0, "sP": 20736, "sSp": 23040}
 assert int(re.search(r"sBig \+ (\d+)\)", body).group(1)) == 8448
-lds = [("sort", 4 * SORTN), ("K tile", 2 * (15 * LDQ + 15 * 16 + 8 + 8)), ("V^T", 8448 + 2 * (255 * LDT + 15 + 1)),
-       ("P", 20736 + 2 * (47 * LDT + 15 + 1)), ("partial scores", 23040 + 4 * ((2 * 32 + 31) * 8 + 8)),
-       ("out staging", 2 * (23 * LDQ + 16 * 15 + 2 * 7 + 1 + 1)), ("out read", 2 * (23 * LDQ + 31 * 8 + 8))]
-for n, e in lds:
-    if e > BIG: die(f"LDS overflow {n}: {e} > {BIG}")
+for GRP in GRPS:
+    NCOL = NR * GRP; NCT = NCOL // 16; HALF = NCOL // 2
+    lds = [("sort", 4 * SORTN), ("K tile", 2 * (15 * LDQ + 15 * 16 + 8 + 8)), ("V^T", 8448 + 2 * (255 * LDT + 15 + 1)),
+           ("P", 20736 + 2 * ((NCOL - 1) * LDT + 15 + 1)), ("partial scores", 23040 + 4 * (((NCT - 1) * 32 + 31) * 8 + 8)),
+           ("out staging", 2 * ((HALF - 1) * LDQ + 16 * 15 + 2 * 7 + 1 + 1)), ("out read", 2 * ((HALF - 1) * LDQ + 31 * 8 + 8))]
+    for n, e in lds:
+        if e > BIG: die(f"GRP {GRP}: LDS overflow {n}: {e} > {BIG}")
+    if 20736 + 2 * NCOL * LDT > 23040: die(f"GRP {GRP}: P overlaps the partial scores")
+    print("GRP %d lds ok (aliased region %d B, max use %d B)" % (GRP, BIG, max(e for _, e in lds)))
 if consts["NGRP"] * NR > MAXU: die("union exceeds MAXU")
-print("lds ok (aliased region %d B, max use %d B)" % (BIG, max(e for _, e in lds)))
 
 # ---- part 2: replay
 rng = np.random.default_rng(11)
@@ -52,9 +57,10 @@ viol = []
 def chk(kind, lo, n_el, size, what):
     if lo < 0 or lo + n_el > size: viol.append((kind, what, lo, n_el, size))
 
-def scenario(ctx, R, q_stride, o_stride, tok_stride, adversarial):
+def scenario(GRP, ctx, R, q_stride, o_stride, tok_stride, adversarial):
+    NCT = NR * GRP // 16; HALF = NR * GRP // 2
     npages = ctx // PAGE; ntok = ctx
-    q_size = (R - 1) * q_stride + 24 * HD; o_size = (R - 1) * o_stride + 24 * HD
+    q_size = (R - 1) * q_stride + 2 * GRP * HD; o_size = (R - 1) * o_stride + 2 * GRP * HD
     kv_size = (ntok - 1) * tok_stride + 2 * HD; idx_size = R * KPAD
     if adversarial:
         bt = rng.integers(-2**31, 2**31 - 1, npages); bt[::3] = rng.integers(0, npages, len(bt[::3]))
@@ -77,8 +83,8 @@ def scenario(ctx, R, q_stride, o_stride, tok_stride, adversarial):
                     if f >= 0:
                         key = ((f >> 2) << 6) & 0xFFFFFFFF      # uint32 wrap as in the kernel
                         ublk.append(key >> 6)
-            for w in range(6):                           # phase B: q fragments
-                ctq, dhq = w % 3, w // 3
+            for w in range(2 * NCT):                     # phase B: q fragments
+                ctq, dhq = w % NCT, w // NCT
                 for ln in (0, 15, 16, 31):
                     colq = 16 * ctq + (ln & 15); rhoq = colq // GRP; hq = colq - rhoq * GRP
                     rowq = min(row0 + rhoq, R - 1)
@@ -93,17 +99,19 @@ def scenario(ctx, R, q_stride, o_stride, tok_stride, adversarial):
                     tk = TOKC(pg * PAGE + (t0 % PAGE) + (kk & 3), ntok)
                     for dch in (0, 15):
                         chk("kv", IX_KV(tk, g, dch * 16, tok_stride), 16, kv_size, (tk, g))
-            for c in range(24 * 32 * 2):                 # phase D: stores
-                ph = c // (24 * 32); cc = c % (24 * 32); cl = cc >> 5; ch = cc & 31
-                col = cl + 24 * ph; rho = col // GRP; h = col - rho * GRP; row = row0 + rho
+            for c in range(HALF * 32 * 2):               # phase D: stores
+                ph = c // (HALF * 32); cc = c % (HALF * 32); cl = cc >> 5; ch = cc & 31
+                col = cl + HALF * ph; rho = col // GRP; h = col - rho * GRP; row = row0 + rho
                 if row < R: chk("o", IX_O(row, g * GRP + h, ch * 8, o_stride), 8, o_size, (row, h))
         if len(ublk) > MAXU - 8: viol.append(("union", "too many", len(ublk), 0, MAXU))
 
-for ctx in (16384, 131072, 163840):
-    for R in (1, 2, 3, 5, 2048, 8190, 8192):
-        for adv in (False, True):
-            scenario(ctx, R, 24 * HD, 24 * HD, 2 * HD, adv)
-    scenario(ctx, 4097, 3 * 24 * HD, 24 * HD, 2 * HD + 64, True)       # padded strides
+for GRP in GRPS:
+    H = 2 * GRP
+    for ctx in (16384, 131072, 163840):
+        for R in (1, 2, 3, 5, 2048, 8190, 8192):
+            for adv in (False, True):
+                scenario(GRP, ctx, R, H * HD, H * HD, 2 * HD, adv)
+        scenario(GRP, ctx, 4097, 3 * H * HD, H * HD, 2 * HD + 64, True)       # padded strides
 if viol:
     print("FAIL: %d violations, first: %s" % (len(viol), viol[:3])); sys.exit(1)
 print("replay ok")
