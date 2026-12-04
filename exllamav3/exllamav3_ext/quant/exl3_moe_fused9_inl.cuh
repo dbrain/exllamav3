@@ -363,7 +363,7 @@ __device__ __forceinline__ void ph_topk9(const Params& p, Smem<S>& s, int vm = 0
     MF_DIMS
     constexpr int KEYS = DM::KEYS;
     const int R = p.R, wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    constexpr bool TK2_OK = NEXP == 512 && KEYS == 16 && TOPK <= 16;   // other shapes (test shapes) keep the plain selection
+    constexpr bool TK2_OK = NEXP <= 512 && KEYS * 32 == NEXP && TOPK <= 16;   // keys hold 511 - expert in 9 bits; smaller (test) shapes take it too
     if (TK2_OK && (vm & V_TK2) && wave < R)
     {
         uint32_t uk[KEYS];

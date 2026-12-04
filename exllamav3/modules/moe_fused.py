@@ -32,11 +32,19 @@ MF9 = {"variant": int(os.environ.get("EXL3_MOE_FUSED9", "1441792"), 0), "timing"
        # ballot top-k in the expert selection (variant bit 0x1000), bit-identical to the plain loop; EXL3_MOE_TK2=0 turns it off
        "tk2": os.environ.get("EXL3_MOE_TK2", "1") not in ("", "0"),
        # gate/up and down as small-block streaming grids (variant bit 0x200000, quant/exl3_moe_mv2.cuh), byte-identical; K4/S6 shape at 0x160000 only
-       "mv2": os.environ.get("EXL3_MOE_MV2", "0") not in ("", "0")}
+       "mv2": os.environ.get("EXL3_MOE_MV2", "0") not in ("", "0"),
+       # front-end phases restructured for latency (variant bit 0x400000, quant/exl3_moe_glue2.cuh), byte-identical; served shapes at 0x160000 only
+       "glue2": os.environ.get("EXL3_MOE_GLUE2", "0") not in ("", "0")}
 
 
-def mf9_variant(native_k4s6: bool) -> int:
-    return MF9["variant"] | (0x1000 if MF9["tk2"] else 0) | (0x200000 if MF9["mv2"] and native_k4s6 and (MF9["variant"] & 0x1f0000) == 0x160000 else 0)
+# shapes (D, H, LR, NEXP, TOPK, INTER, RB, SB) with mv2 grids: Qwen3.8-Flash-Next K4/S6, Qwen4-35B-A3B K4/S4 and K4/S6
+MV2_SHAPES = {(2560, 4, 320, 512, 10, 640, 4, 6), (2048, 4, 256, 256, 8, 512, 4, 4), (2048, 4, 256, 256, 8, 512, 4, 6)}
+
+
+def mf9_variant(mv2_shape: bool) -> int:
+    split = (MF9["variant"] & 0x1f0000) == 0x160000
+    return (MF9["variant"] | (0x1000 if MF9["tk2"] else 0) | (0x200000 if MF9["mv2"] and mv2_shape and split else 0)
+            | (0x400000 if MF9["glue2"] and mv2_shape and split else 0))
 
 
 def enabled_by_env() -> bool:
@@ -99,7 +107,7 @@ class FusedMoEHalf:
             self.extra_bytes = 0
             return
         self.shape = (self.D, self.H, self.LR, self.NEXP, self.TOPK, self.INTER, self.RB, self.SB)
-        self.k4s6 = self.shape == (2560, 4, 320, 512, 10, 640, 4, 6)
+        self.mv2_shape = self.shape in MV2_SHAPES
         E = self.NEXP
         self.native = os.environ.get("EXL3_MOE_FUSED_LAYOUT", "native") != "repack"
         lin = [(mlp.gates[e].inner, mlp.ups[e].inner, mlp.downs[e].inner) for e in range(E)] + [(sg, su, sd)]
@@ -197,7 +205,7 @@ class FusedMoEHalf:
             fq, fsc, uq, usc = gr.q8_set()
             R8["calls"] += 1
             torch.ops.mf9.half(x, fq, fsc, uq, usc, gr.w_h, self.router, self.sgate,
-                               self.wt, self.svt, self.ws, gr.rms_eps, 1, 0, mf9_variant(self.k4s6), *self.shape)
+                               self.wt, self.svt, self.ws, gr.rms_eps, 1, 0, mf9_variant(self.mv2_shape), *self.shape)
             return x
         if x.shape[0] * x.shape[1] > MAX_ROWS:
             # several jobs (b > 1, e.g. the MTP drafter at 5+ sessions) split over their rows like one job: rows are independent
@@ -210,7 +218,7 @@ class FusedMoEHalf:
         if MF9["variant"] and self.native and hasattr(torch.ops, "mf9") and hasattr(torch.ops.mf9, "half"):
             # core9 kernel (forced-inline phases, two blocks per WGP), byte-identical to the kernel below; same workspace layout
             torch.ops.mf9.half(x, fq, fsc, uq, usc, gr.w_h, self.router, self.sgate,
-                               self.wt, self.svt, self.ws, gr.rms_eps, 1, MF9["timing"], mf9_variant(self.k4s6), *self.shape)
+                               self.wt, self.svt, self.ws, gr.rms_eps, 1, MF9["timing"], mf9_variant(self.mv2_shape), *self.shape)
             return x
         ext.exl3_moe_fused_half(x, fq, fsc, uq, usc, gr.w_h, self.router, self.sgate,
                                 self.wt, self.svt, self.ws, gr.rms_eps, int(self.native), *self.shape)
