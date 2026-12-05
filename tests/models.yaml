@@ -94,6 +94,12 @@ models:
     path: gpt-oss-20b/exl3/2.00bpw_mul1
     tags: [swa, sinks, moe, attention, mul1]
 
+  qwen4-moe:
+    path: qwen4-35b-a3b/exl3/4.17bpw_h5_ng8
+    tags: [qwen4]
+    notes: turboderp's Qwen4-35B-A3B quant; ships tiktoken.model and encoding_qwen4.py, the reference the tokenizer
+      tests compare against
+
   # Truncated stubs of large architectures (a few layers of the real model, converted). Not downloadable: build
   # them by truncating num_hidden_layers of the real checkpoint and converting, then point to them from
   # tests/models.local.yaml. Tests that need them skip otherwise.

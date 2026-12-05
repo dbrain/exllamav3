@@ -1,6 +1,6 @@
 from __future__ import annotations
 import torch
-import os, re, threading
+import json, os, re, threading
 from tokenizers import Tokenizer as HFTokenizer, models
 from ..util import synchronized
 from ..util.file import maybe_read_json
@@ -365,13 +365,14 @@ class Tokenizer:
         tid = self.extended_piece_to_id.get(token, self.get_piece_to_id_dict().get(token))
         return tid
 
-    def _verified_cuts(self, text: str, groups: list[list[int]]) -> list[int]:
+    def _verified_cuts(self, text: str, groups: list[list[int]], backend: HFTokenizer | None = None) -> list[int]:
         """Per group of candidates, the first cut in check preference order that this tokenizer proves
         lands on a pre-token boundary: a cut does when the ids of a window across it are unchanged by
         splitting that window at the cut, so the ids of the chunks are the ids of the whole text. A
         group whose candidates all fail is dropped, which merges the chunks around it. The first
         candidate of each group is checked alone, and only the remaining candidates of the groups
         that fail it take a second batch"""
+        backend = backend or self.tokenizer
         n = len(text)
 
         def windows(cands: list[int]) -> list[str]:
@@ -395,7 +396,7 @@ class Tokenizer:
             return []
         first = [group[0] for group in groups]
         with _parallel_backend():
-            encs = self.tokenizer.encode_batch(windows(first), add_special_tokens = False)
+            encs = backend.encode_batch(windows(first), add_special_tokens = False)
         cuts, retry = [None] * len(groups), []
         for j, group in enumerate(groups):
             if encs[3 * j + 1].ids + encs[3 * j + 2].ids == encs[3 * j].ids:
@@ -404,7 +405,7 @@ class Tokenizer:
                 retry.append((j, group[1:]))
         if retry:
             with _parallel_backend():
-                encs = self.tokenizer.encode_batch(windows([p for _, cands in retry for p in cands]),
+                encs = backend.encode_batch(windows([p for _, cands in retry for p in cands]),
                                                    add_special_tokens = False)
             i = 0
             for j, cands in retry:
@@ -416,23 +417,24 @@ class Tokenizer:
                 i += 3 * len(cands)
         return [p for p in cuts if p is not None]
 
-    def _chunks(self, text: str) -> list[str]:
+    def _chunks(self, text: str, backend: HFTokenizer | None = None) -> list[str]:
         """Long texts cut at the boundaries this tokenizer accepts, short ones not at all"""
         if len(text) < _CHUNK_MIN_CHARS:
             return [text]
-        return _split_at(text, self._verified_cuts(text, _cut_positions(text)))
+        return _split_at(text, self._verified_cuts(text, _cut_positions(text), backend))
 
-    def _encode_texts(self, texts: list[str]) -> list[list[int]]:
+    def _encode_texts(self, texts: list[str], backend: HFTokenizer | None = None) -> list[list[int]]:
         """Backend encode of several texts (special-token mode already set on the backend). Long
         texts are cut at pre-token boundaries and everything goes through one batch call with the
         backend's parallelism on, so a single long prompt is spread over the cores; short inputs take
         the plain call"""
+        backend = backend or self.tokenizer
         if sum(len(t) for t in texts) < _CHUNK_MIN_CHARS or len(texts) == 1 and len(texts[0]) < _CHUNK_MIN_CHARS:
-            return [self.tokenizer.encode(t, add_special_tokens = False).ids for t in texts]
-        groups = [self._chunks(t) for t in texts]
+            return [backend.encode(t, add_special_tokens = False).ids for t in texts]
+        groups = [self._chunks(t, backend) for t in texts]
         flat = [c for g in groups for c in g]
         with _parallel_backend():
-            encs = self.tokenizer.encode_batch(flat, add_special_tokens = False)
+            encs = backend.encode_batch(flat, add_special_tokens = False)
         out, i = [], 0
         for g in groups:
             ids = []
@@ -472,6 +474,19 @@ class Tokenizer:
 
         return encoded
 
+    @cached_property
+    def plain_tokenizer(self) -> HFTokenizer:
+        # tokenizer.json without its non-special added tokens: the backend matches those in the input even in
+        # split-special mode, so text that holds one (Qwen4's <|fim_prefix|>, <|file_sep|>) needs a backend that
+        # does not know them
+        spec = json.loads(self.tokenizer.to_str())
+        spec["added_tokens"] = [t for t in spec["added_tokens"] if t["special"]]
+        t = HFTokenizer.from_str(json.dumps(spec))
+        t.no_truncation()
+        t.no_padding()
+        t.encode_special_tokens = True
+        return t
+
     def encode_part(self, text: str, special: bool) -> list[int]:
         # Special tokens declared in tokenizer_config.json but absent from tokenizer.json (the
         # underlying tokenizer cannot match what it doesn't know) are split out here when
@@ -502,9 +517,12 @@ class Tokenizer:
         special: bool,
         embeddings: list[MMEmbedding],
         position_offset: int = 0,
+        plain: bool = False,
     ):
         """position_offset: prompt position of the first id produced here (1 when a BOS token
-        will be prepended), so position-aligned embeddings land on the right phase."""
+        will be prepended), so position-aligned embeddings land on the right phase.
+        plain: the text is only text, no added token matched, special or not (a data segment of a
+        chat encoder that tokenizes data and protocol apart, as Qwen4's does)."""
         out_parts = []
 
         if embeddings:
@@ -519,7 +537,8 @@ class Tokenizer:
             if text in aliases:
                 out_parts += aliases[text].token_list_at(position_offset + len(out_parts))
             else:
-                out_parts += self.encode_part(text, special)
+                out_parts += self._encode_texts([text], self.plain_tokenizer)[0] if plain else \
+                    self.encode_part(text, special)
 
         return out_parts
 
